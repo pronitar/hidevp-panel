@@ -131,6 +131,8 @@ One command on each server:
 bash <(curl -fsSL https://github.com/pronitar/hidevp-panel/releases/latest/download/install.sh)
 ```
 
+The one-command installer verifies the signed release manifest against its built-in Ed25519 public key before downloading and checking the ZIP. Use the official GitHub release for the installer itself.
+
 Manually: download `hidevp-panel-<version>.zip` from [Releases](https://github.com/pronitar/hidevp-panel/releases), upload it to `/root` and run:
 
 ```bash

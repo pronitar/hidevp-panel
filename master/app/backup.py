@@ -1,3 +1,4 @@
+import hashlib
 import io
 import os
 import json
@@ -5,9 +6,10 @@ import sqlite3
 import tempfile
 import time
 import zipfile
+from contextlib import ExitStack, closing
 from pathlib import Path
 
-from .db import DATA, SCHEMA, MIGRATIONS, conn, get_setting
+from .db import DATA, DB_PATH, SCHEMA, MIGRATIONS, conn, get_setting
 
 BACKUP_DIR = DATA / "backups"
 KEEP_AUTO = 10
@@ -80,12 +82,28 @@ def _strip(c: sqlite3.Connection, parts: tuple):
     c.commit()
 
 
+REFERENCE_KEYS = {"users": "uuid", "promos": "code", "payments": "tg_charge_id"}
+
+
+def _reference_ids(c: sqlite3.Connection, table: str) -> dict:
+    key = REFERENCE_KEYS[table]
+    return {row_id: hashlib.sha256((value.lower() if table == "promos" else value).encode()).hexdigest()
+            for row_id, value in c.execute(f"SELECT id, {key} FROM {table}") if value}
+
+
+def _backup_refs(c: sqlite3.Connection, parts: tuple) -> dict:
+    dependencies = {"users": {"payments", "promos"}, "promos": {"users", "payments"}, "payments": {"promos"}}
+    return {table: list(_reference_ids(c, table).items()) for table, needed_by in dependencies.items()
+            if table not in parts and needed_by.intersection(parts)}
+
+
 def make_zip(parts=None) -> bytes:
     parts = clean_parts(parts)
     with tempfile.TemporaryDirectory() as td:
         dst_path = Path(td) / "panel.db"
         dst = sqlite3.connect(dst_path)
         conn().backup(dst)
+        refs = _backup_refs(dst, parts)
         if parts != ALL_PARTS:
             _strip(dst, parts)
             dst.execute("VACUUM")
@@ -93,6 +111,8 @@ def make_zip(parts=None) -> bytes:
         dst.close()
         meta = {"app": "hidevp-panel", "version": _version(), "created": time.time(),
                 "public_url": get_setting("public_url"), "counts": n, "parts": list(parts)}
+        if refs:
+            meta["references"] = refs
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(dst_path, "panel.db")
@@ -198,8 +218,9 @@ def _cols(c, table) -> list[str]:
 def restore(data: bytes, mode: str) -> dict:
     if mode not in ("replace", "merge"):
         raise BackupError("Неизвестный режим восстановления")
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
         src, meta = _open_upload(data, td)
+        stack.callback(src.close)
         parts = clean_parts(meta.get("parts")) if meta.get("parts") else ALL_PARTS
         before = auto_backup("before-restore")
         dst = conn()
@@ -218,11 +239,13 @@ def restore(data: bytes, mode: str) -> dict:
                 dst.execute("INSERT OR IGNORE INTO sessions(token,admin_id,created) VALUES(?,?,?)", (se["token"], se["admin_id"], se["created"]))
             stats = counts(dst)
         else:
-            stats = _merge(src, dst, parts)
+            with closing(sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)) as merge_db:
+                merge_db.row_factory = sqlite3.Row
+                merge_db.execute("PRAGMA foreign_keys=ON")
+                stats = _merge(src, merge_db, parts, meta.get("references") or {})
         for k, v in keep_settings.items():
             if v:
                 dst.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
-        src.close()
     return {"mode": mode, "parts": list(parts), "stats": stats, "auto_backup": before.name, "from_version": meta.get("version", "?"),
             "from_created": meta.get("created", 0)}
 
@@ -286,12 +309,15 @@ def _replace_parts(src: sqlite3.Connection, dst: sqlite3.Connection, parts: tupl
     return counts(dst)
 
 
-def _merge(src: sqlite3.Connection, dst: sqlite3.Connection, parts: tuple = ALL_PARTS) -> dict:
+def _merge(src: sqlite3.Connection, dst: sqlite3.Connection, parts: tuple, refs: dict) -> dict:
     st = {"settings": 0, "nodes_new": 0, "nodes_upd": 0, "vpns_new": 0, "vpns_upd": 0, "users_new": 0,
-          "users_upd": 0, "promos_new": 0, "promos_upd": 0, "payments_new": 0, "traffic_upd": 0}
+          "users_upd": 0, "promos_new": 0, "promos_upd": 0, "payments_new": 0, "traffic_upd": 0,
+          "devices": 0, "orders": 0, "notices": 0, "notice_msgs": 0, "promo_uses": 0}
+
+    columns = {table: _cols(dst, table) for part in parts for table in PARTS[part]}
 
     def upsert(table, row: dict, existing_id):
-        cols = [c for c in _cols(dst, table) if c != "id" and c in row]
+        cols = [c for c in columns[table] if c != "id" and c in row]
         if existing_id:
             dst.execute(f"UPDATE {table} SET {', '.join(c + '=?' for c in cols)} WHERE id=?",
                         (*[row[c] for c in cols], existing_id))
@@ -300,37 +326,59 @@ def _merge(src: sqlite3.Connection, dst: sqlite3.Connection, parts: tuple = ALL_
                           [row[c] for c in cols])
         return cur.lastrowid
 
-    dst.execute("BEGIN")
+    def match(table, **key):
+        where = " AND ".join(f"{column} IS ?" for column in key)
+        row = dst.execute(f"SELECT id FROM {table} WHERE {where}", tuple(key.values())).fetchone()
+        return row["id"] if row else None
+
+    def rows(table, part):
+        return src.execute(f"SELECT * FROM {table}") if part in parts else ()
+
+    def reference_map(table):
+        if not refs.get(table):
+            return {}
+        dest_ids = {value: row_id for row_id, value in _reference_ids(dst, table).items()}
+        return {source_id: dest_ids[value] for source_id, value in refs[table] if value in dest_ids}
+
+    dst.execute("BEGIN IMMEDIATE")
     try:
-        for r in src.execute("SELECT key, value FROM settings"):
+        for r in rows("settings", "settings"):
             if r["key"] in ACCESS_SETTINGS:
                 continue
             dst.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (r["key"], r["value"]))
             st["settings"] += 1
         node_map = {}
-        for r in src.execute("SELECT * FROM nodes"):
+        for r in rows("nodes", "servers"):
             r = dict(r)
             ex = dst.execute("SELECT id FROM nodes WHERE host=? AND port=?", (r["host"], r["port"])).fetchone()
             node_map[r["id"]] = upsert("nodes", r, ex[0] if ex else None)
             st["nodes_upd" if ex else "nodes_new"] += 1
-        for r in src.execute("SELECT * FROM vpns"):
+        vpn_map, upstreams = {}, {}
+        for r in rows("vpns", "vpns"):
             r = dict(r)
             nid = node_map.get(r["node_id"])
             if not nid:
                 continue
             r["node_id"] = nid
-            ex = dst.execute("SELECT id FROM vpns WHERE node_id=? AND port=?", (nid, r["port"])).fetchone()
-            upsert("vpns", r, ex[0] if ex else None)
-            st["vpns_upd" if ex else "vpns_new"] += 1
-        promo_map = {}
-        for r in src.execute("SELECT * FROM promos"):
+            existing = match("vpns", node_id=nid, port=r["port"])
+            vid = upsert("vpns", r, existing)
+            vpn_map[r["id"]] = vid
+            upstreams[vid] = r.get("upstream_id")
+            st["vpns_upd" if existing else "vpns_new"] += 1
+        dst.executemany("UPDATE vpns SET upstream_id=? WHERE id=?",
+                        [(vpn_map.get(upstream, 0), vid) for vid, upstream in upstreams.items()])
+        promo_map = reference_map("promos")
+        promo_owners = {}
+        for r in rows("promos", "promos"):
             r = dict(r)
             ex = dst.execute("SELECT id FROM promos WHERE code=? COLLATE NOCASE", (r["code"],)).fetchone()
             promo_map[r["id"]] = upsert("promos", r, ex[0] if ex else None)
+            promo_owners[promo_map[r["id"]]] = r.get("user_id")
             st["promos_upd" if ex else "promos_new"] += 1
-        user_map = {}
-        for r in (src.execute("SELECT * FROM users") if "users" in parts else []):
+        user_map = reference_map("users")
+        referrals = {}
+        for r in rows("users", "users"):
             r = dict(r)
             ex = _find_user(dst, r)
             if "stats" not in parts:
@@ -338,29 +386,79 @@ def _merge(src: sqlite3.Connection, dst: sqlite3.Connection, parts: tuple = ALL_
                     r.pop(c, None)
             if r.get("phone"):
                 dst.execute("UPDATE users SET phone='' WHERE phone=? AND id!=?", (r["phone"], ex[0] if ex else -1))
-            r["promo_id"] = promo_map.get(r.get("promo_id") or 0, 0)
-            user_map[r["id"]] = upsert("users", r, ex[0] if ex else None)
+            if "promos" in parts or "promos" in refs:
+                r["promo_id"] = promo_map.get(r.get("promo_id")) or 0
+            else:
+                r.pop("promo_id", None)
+            uid = upsert("users", r, ex[0] if ex else None)
+            user_map[r["id"]] = uid
+            referrals[uid] = r.get("ref_by")
             st["users_upd" if ex else "users_new"] += 1
+        dst.executemany("UPDATE users SET ref_by=? WHERE id=?",
+                        [(user_map.get(ref, 0), uid) for uid, ref in referrals.items()])
+        dst.executemany("UPDATE promos SET user_id=? WHERE id=?",
+                        [(user_map.get(owner, -1) if owner else 0, pid) for pid, owner in promo_owners.items()])
+        for r in rows("devices", "users"):
+            r = dict(r)
+            r["user_id"] = user_map.get(r["user_id"])
+            if r["user_id"]:
+                upsert("devices", r, match("devices", user_id=r["user_id"], hwid=r["hwid"]))
+                st["devices"] += 1
         if "stats" in parts and "users" not in parts:
             st["traffic_upd"] = _traffic_only(src, dst)
-        pay_map = {}
-        for r in src.execute("SELECT * FROM payments"):
+        pay_map = reference_map("payments")
+        charge_map = {}
+        for table in ("crypto_invoices", "manual_payments", "ext_payments"):
+            for r in rows(table, "payments"):
+                r = dict(r)
+                r["user_id"] = user_map.get(r["user_id"])
+                r["promo_id"] = promo_map.get(r.get("promo_id")) or 0
+                if table == "crypto_invoices":
+                    key = {"invoice_id": r["invoice_id"]}
+                elif table == "ext_payments" and r["ext_id"]:
+                    key = {"provider": r["provider"], "ext_id": r["ext_id"]}
+                else:
+                    key = {k: r[k] for k in ("user_id", "created", "amount", "months")}
+                    if table == "ext_payments":
+                        key["provider"] = r["provider"]
+                existing = match(table, **key)
+                order_id = existing or upsert(table, r, None)
+                st["orders"] += int(existing is None)
+                if table == "manual_payments":
+                    charge_map[f"manual:{r['id']}"] = f"manual:{order_id}"
+                elif table == "ext_payments" and not r["ext_id"]:
+                    charge_map[f"{r['provider']}:{r['id']}"] = f"{r['provider']}:{order_id}"
+        for r in rows("payments", "payments"):
             r = dict(r)
-            ex = dst.execute("SELECT id FROM payments WHERE tg_charge_id=?", (r["tg_charge_id"],)).fetchone()
-            if ex:
-                pay_map[r["id"]] = ex[0]
-                continue
-            r["user_id"] = user_map.get(r["user_id"], r["user_id"])
-            r["promo_id"] = promo_map.get(r.get("promo_id") or 0, 0)
-            pay_map[r["id"]] = upsert("payments", r, None)
-            st["payments_new"] += 1
-        for r in src.execute("SELECT * FROM promo_uses"):
+            r["user_id"] = user_map.get(r["user_id"])
+            r["promo_id"] = promo_map.get(r.get("promo_id")) or 0
+            r["tg_charge_id"] = charge_map.get(r["tg_charge_id"], r["tg_charge_id"])
+            key = ({"tg_charge_id": r["tg_charge_id"]} if r["tg_charge_id"] else
+                   {k: r[k] for k in ("tg_charge_id", "user_id", "created", "amount", "months", "method")})
+            existing = match("payments", **key)
+            pay_map[r["id"]] = existing or upsert("payments", r, None)
+            st["payments_new"] += int(existing is None)
+        for r in rows("promo_uses", "promos"):
             r = dict(r)
             pid = pay_map.get(r["payment_id"])
-            if pid and not dst.execute("SELECT id FROM promo_uses WHERE payment_id=?", (pid,)).fetchone():
-                r.update(payment_id=pid, user_id=user_map.get(r["user_id"], r["user_id"]),
-                         promo_id=promo_map.get(r["promo_id"], r["promo_id"]))
+            promo_id = promo_map.get(r["promo_id"])
+            if pid and promo_id and not match("promo_uses", payment_id=pid):
+                r.update(payment_id=pid, user_id=user_map.get(r["user_id"]), promo_id=promo_id)
                 upsert("promo_uses", r, None)
+                st["promo_uses"] += 1
+        notice_map = {}
+        for r in rows("notices", "notices"):
+            r = dict(r)
+            key = {"created": r["created"]} if r["created"] else {"created": r["created"], "text": r["text"]}
+            notice_map[r["id"]] = upsert("notices", r, match("notices", **key))
+            st["notices"] += 1
+        for r in rows("notice_msgs", "notices"):
+            r = dict(r)
+            r["notice_id"] = notice_map.get(r["notice_id"])
+            if r["notice_id"]:
+                key = {k: r[k] for k in ("notice_id", "chat_id", "message_id")}
+                upsert("notice_msgs", r, match("notice_msgs", **key))
+                st["notice_msgs"] += 1
         dst.execute("COMMIT")
     except Exception:
         dst.execute("ROLLBACK")

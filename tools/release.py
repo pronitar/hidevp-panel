@@ -45,6 +45,14 @@ def keygen():
     print(pub_b64(key))
 
 
+def installer_for(pub: str) -> Path:
+    installer = ROOT / "get.sh"
+    pinned = re.search(r'^RELEASE_PUBLIC_KEY="([^"]+)"$', installer.read_text(encoding="utf-8"), re.M)
+    if not pinned or pinned.group(1) != pub:
+        sys.exit("Release signing key does not match the public key pinned in get.sh")
+    return installer
+
+
 def build(zip_path: str, notes: str, out_dir: Path, key: Ed25519PrivateKey) -> dict:
     pub = pub_b64(key)
     with tempfile.TemporaryDirectory() as td:
@@ -54,8 +62,8 @@ def build(zip_path: str, notes: str, out_dir: Path, key: Ed25519PrivateKey) -> d
         if not vers:
             sys.exit("В архиве нет файла VERSION")
         root = vers[0].parent
-        version = (root / "VERSION").read_text().strip()
-        agent = re.search(r'^VERSION = "(.+?)"', (root / "node" / "agent.py").read_text(), re.M)
+        version = (root / "VERSION").read_text(encoding="utf-8").strip()
+        agent = re.search(r'^VERSION = "(.+?)"', (root / "node" / "agent.py").read_text(encoding="utf-8"), re.M)
         (root / "master" / "app" / "release_key.pub").write_text(pub + "\n")
         out_dir.mkdir(parents=True, exist_ok=True)
         name = f"hidevp-panel-{version}.zip"
@@ -69,7 +77,7 @@ def build(zip_path: str, notes: str, out_dir: Path, key: Ed25519PrivateKey) -> d
                 "file": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
                 "created": int(time.time()), "notes": notes.strip()[:2000]}
     manifest["signature"] = base64.b64encode(key.sign(canon(manifest))).decode()
-    (out_dir / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+    (out_dir / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"manifest": manifest, "pubkey": pub}
 
 
@@ -89,11 +97,13 @@ def main():
     if not raw.strip():
         sys.exit("Секрет HIDEVP_RELEASE_KEY не задан: Settings → Secrets and variables → Actions → New repository secret")
     notes = Path(a.notes_file).read_text(encoding="utf-8") if a.notes_file and Path(a.notes_file).exists() else ""
-    res = build(a.zip, notes, Path(a.out), load_key(raw))
+    key = load_key(raw)
+    installer = installer_for(pub_b64(key))
+    res = build(a.zip, notes, Path(a.out), key)
     m = res["manifest"]
     if a.expect_version and a.expect_version.lstrip("v") != m["version"]:
         sys.exit(f"Тег {a.expect_version} не совпадает с файлом VERSION ({m['version']}) — исправьте VERSION или тег")
-    shutil.copyfile(ROOT / "get.sh", Path(a.out) / "install.sh")
+    shutil.copyfile(installer, Path(a.out) / "install.sh")
     print(f"version={m['version']}\nagent={m['agent_version']}\nsha256={m['sha256']}\npubkey={res['pubkey']}")
 
 
