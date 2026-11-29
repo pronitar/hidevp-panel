@@ -8,11 +8,17 @@ import re
 import time
 
 from . import botui, core, devices, growth, payments, promo, tg
-from .db import ex, ex_count, get_setting, q1, set_setting
+from .db import ex, ex_count, get_setting, q1, set_setting, transaction
 from .events import request_sync
 from .tg import TelegramError
 
 log = logging.getLogger("bot")
+
+ORDER_CONFIRMATION = {
+    "manual": "UPDATE manual_payments SET status='confirmed', decided_by=? WHERE id=? AND status IN ('new','claimed')",
+    "crypto": "UPDATE crypto_invoices SET status='paid' WHERE id=? AND status IN ('active','expired')",
+    "external": "UPDATE ext_payments SET status='paid' WHERE id=? AND status IN ('new','pending','expired','underpaid')",
+}
 
 MONTHS = {
     "ru": {1: "1 месяц", 2: "2 месяца", 3: "3 месяца", 6: "6 месяцев", 9: "9 месяцев", 12: "12 месяцев", 24: "24 месяца"},
@@ -145,11 +151,13 @@ class BotManager:
                 updates = await self.bot.call("getUpdates", _http_timeout=55, timeout=40, offset=offset,
                                               allowed_updates=["message", "callback_query", "pre_checkout_query"])
                 for upd in updates:
-                    offset = upd["update_id"] + 1
                     try:
                         await self.handle(upd)
                     except Exception:
+                        if upd.get("message", {}).get("successful_payment"):
+                            raise
                         log.exception("handle update")
+                    offset = upd["update_id"] + 1
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -550,11 +558,8 @@ class BotManager:
     async def activate_free(self, chat, u, months, p, method="stars"):
         cur = payments.currency(method)
         base = payments.base_price(method, months)
-        pid = ex("INSERT INTO payments(user_id,tg_charge_id,months,amount,created,promo_id,full_amount,method,currency)"
-                 " VALUES(?,?,?,?,?,?,?,?,?)",
-                 (u["id"], f"promo:{p['id']}:{u['id']}:{int(time.time())}", months, 0, time.time(), p["id"], base, "promo", cur))
-        promo.record_use(p, u["id"], pid, months, 0, base, cur)
-        return await self.activated(chat, u["id"], months, 0, p, cur)
+        await self.record_payment(chat, u["id"], months, 0, p["id"], "promo", cur,
+                                  f"promo:{p['id']}:{u['id']}:{int(time.time())}", full_amount=base)
 
     def invoice_params(self, u, months: int, method: str) -> dict:
         cfg = payments.load()
@@ -662,23 +667,24 @@ class BotManager:
                                   {"text": TA("❌ Отклонить", "❌ Reject"), "callback_data": f"mpa:no:{oid}"}]]})
 
     async def manual_decide(self, oid: int, approve: bool, by: str) -> str:
-        status = "confirmed" if approve else "rejected"
-        if not ex_count("UPDATE manual_payments SET status=?, decided_by=? WHERE id=? AND status IN ('new','claimed')",
-                        (status, by[:60], oid)):
-            return ""
         o = q1("SELECT * FROM manual_payments WHERE id=?", (oid,))
+        if not o or o["status"] not in ("new", "claimed"):
+            return ""
         u = q1("SELECT * FROM users WHERE id=?", (o["user_id"],))
-        if not u:
-            return status
         if approve:
-            await self.record_payment(u.get("tg_id"), u["id"], o["months"], o["amount"], o["promo_id"], "manual",
-                                      o["currency"], f"manual:{oid}")
-        elif u.get("tg_id"):
+            recorded = await self.record_payment((u or {}).get("tg_id"), o["user_id"], o["months"], o["amount"],
+                                                 o["promo_id"], "manual", o["currency"], f"manual:{oid}",
+                                                 source="manual", source_args=(by[:60], oid), full_amount=o["full_amount"])
+            return "confirmed" if recorded else ""
+        if not ex_count("UPDATE manual_payments SET status='rejected', decided_by=? WHERE id=? AND status IN ('new','claimed')",
+                        (by[:60], oid)):
+            return ""
+        if u and u.get("tg_id"):
             sup = (get_setting("support") or "").strip()
             await self.notify(u["tg_id"], (T(u, f"❌ Перевод с кодом {o['code']} не найден.", f"❌ The transfer with code {o['code']} was not found.") if o.get("code")
                                else T(u, f"❌ Оплата по заказу №{oid} не найдена.", f"❌ Payment for order #{oid} was not found."))
                               + (T(u, " Напишите в поддержку: ", " Contact support: ") + html.escape(sup) if sup else ""))
-        return status
+        return "rejected"
 
     def return_url(self, u) -> str:
         if core.public_url():
@@ -909,49 +915,53 @@ class BotManager:
             log.warning("payment ignored: method %s currency %s", method, cur)
             return
         charge = sp.get("telegram_payment_charge_id", "")
-        if q1("SELECT id FROM payments WHERE tg_charge_id=?", (charge,)):
-            return
-        await self.record_payment(msg["chat"]["id"], uid, months, sp["total_amount"], pid, method, cur, charge,
-                                  provider_charge=sp.get("provider_payment_charge_id", ""))
+        await self.record_payment(msg["chat"]["id"], uid, months, sp["total_amount"], pid, method, cur, charge)
 
-    async def record_payment(self, chat, uid, months, total, pid, method, cur, charge, provider_charge=""):
-        base = payments.base_price(method, months) or total
-        pay_id = ex("INSERT INTO payments(user_id,tg_charge_id,months,amount,created,promo_id,full_amount,method,currency)"
-                    " VALUES(?,?,?,?,?,?,?,?,?)", (uid, charge, months, total, time.time(), pid, base, method, cur))
-        p = promo.get(pid) if pid else None
-        if p:
-            promo.record_use(p, uid, pay_id, months, total, base, cur)
-        await self.activated(chat, uid, months, total, p, cur)
-
-    async def on_ext_paid(self, row: dict):
-        charge = f"{row['provider']}:{row['ext_id'] or row['id']}"
-        if q1("SELECT id FROM payments WHERE tg_charge_id=?", (charge,)):
-            return
-        u = q1("SELECT * FROM users WHERE id=?", (row["user_id"],))
-        if not u:
-            return
-        await self.record_payment(row["chat_id"] or u.get("tg_id"), u["id"], row["months"], row["amount"],
-                                  row["promo_id"], row["provider"], row["currency"], charge)
-
-    async def on_crypto_paid(self, row: dict, inv: dict):
-        charge = f"crypto:{row['invoice_id']}"
-        if q1("SELECT id FROM payments WHERE tg_charge_id=?", (charge,)):
-            return
-        u = q1("SELECT * FROM users WHERE id=?", (row["user_id"],))
-        if not u:
-            return
-        await self.record_payment(row["chat_id"] or u.get("tg_id"), u["id"], row["months"], row["amount"],
-                                  row["promo_id"], "crypto", row["currency"], charge)
-
-    async def activated(self, chat, uid: int, months: int, amount: int, p=None, cur: str = "XTR"):
-        core.extend_user(uid, months * 30)
-        ex("UPDATE users SET suspended_until=0 WHERE id=?", (uid,))
-        try:
-            await growth.on_payment(self, uid, amount)
-        except Exception:
-            log.exception("referral bonus")
+    async def record_payment(self, chat, uid, months, total, pid, method, cur, charge, *,
+                             source=None, source_args=(), full_amount=None) -> bool:
+        if not charge:
+            return False
+        with transaction():
+            user = q1("SELECT * FROM users WHERE id=?", (uid,))
+            if not user or q1("SELECT id FROM payments WHERE tg_charge_id=?", (charge,)):
+                return False
+            if method == "promo" and promo.check(promo.get(pid), user, months):
+                return False
+            if source and not ex_count(ORDER_CONFIRMATION[source], source_args):
+                return False
+            base = full_amount or payments.base_price(method, months) or total
+            pay_id = ex("INSERT INTO payments(user_id,tg_charge_id,months,amount,created,promo_id,full_amount,method,currency)"
+                        " VALUES(?,?,?,?,?,?,?,?,?)", (uid, charge, months, total, time.time(), pid, base, method, cur))
+            p = promo.get(pid) if pid else None
+            if p:
+                promo.record_use(p, uid, pay_id, months, total, base, cur)
+            core.extend_user(uid, months * 30)
+            ex("UPDATE users SET suspended_until=0 WHERE id=?", (uid,))
+            referral_messages = growth.payment_bonus(user, total)
         request_sync()
+        for recipient, message in referral_messages:
+            await self.notify(recipient, message)
+        await self.notify_payment(chat, uid, months, total, p, cur)
+        return True
+
+    async def on_ext_paid(self, row: dict) -> bool:
+        u = q1("SELECT tg_id FROM users WHERE id=?", (row["user_id"],))
+        return await self.record_payment(row["chat_id"] or (u or {}).get("tg_id"), row["user_id"], row["months"],
+                                         row["amount"], row["promo_id"], row["provider"], row["currency"],
+                                         f"{row['provider']}:{row['ext_id'] or row['id']}",
+                                         source="external", source_args=(row["id"],), full_amount=row["full_amount"])
+
+    async def on_crypto_paid(self, row: dict) -> bool:
+        u = q1("SELECT tg_id FROM users WHERE id=?", (row["user_id"],))
+        return await self.record_payment(row["chat_id"] or (u or {}).get("tg_id"), row["user_id"], row["months"],
+                                         row["amount"], row["promo_id"], "crypto", row["currency"],
+                                         f"crypto:{row['invoice_id']}",
+                                         source="crypto", source_args=(row["id"],), full_amount=row["full_amount"])
+
+    async def notify_payment(self, chat, uid: int, months: int, amount: int, p, cur: str):
         u = q1("SELECT * FROM users WHERE id=?", (uid,))
+        if not u:
+            return
         if chat:
             head = T(u, "✅ Оплата получена!", "✅ Payment received!") if amount else T(u, "✅ Подписка активирована по промокоду!", "✅ Subscription activated with a promo code!")
             try:

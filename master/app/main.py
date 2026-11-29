@@ -1571,11 +1571,13 @@ async def yoomoney_hook(request: Request):
     row = q1("SELECT * FROM ext_payments WHERE provider='yoomoney' AND ext_id=?", (form.get("label", ""),))
     if not row:
         return PlainTextResponse("ok")
-    if form.get("codepro") == "true" or form.get("unaccepted") == "true":
+    if (form.get("currency") != "643" or form.get("test_notification") == "true"
+            or form.get("codepro") == "true" or form.get("unaccepted") == "true"):
         return PlainTextResponse("ok")
     try:
-        paid = int(round(float(form.get("withdraw_amount") or form.get("amount") or 0) * 100))
-    except ValueError:
+        amount = form.get("withdraw_amount") if form.get("sign") else form.get("amount")
+        paid = int(round(float(amount or form.get("amount") or 0) * 100))
+    except (ValueError, OverflowError):
         paid = 0
     await payments.ext_mark_paid(row, paid, bot.on_ext_paid)
     return PlainTextResponse("ok")

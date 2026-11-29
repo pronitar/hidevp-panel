@@ -2,6 +2,8 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 BASE = Path(os.environ.get("PANEL_HOME", "/opt/hidevp-panel/master"))
@@ -37,6 +39,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS payments (
     id INTEGER PRIMARY KEY, user_id INTEGER, tg_charge_id TEXT, months INTEGER,
     amount INTEGER, created REAL);
+CREATE INDEX IF NOT EXISTS payments_charge ON payments(tg_charge_id);
 CREATE TABLE IF NOT EXISTS crypto_invoices (
     id INTEGER PRIMARY KEY, invoice_id INTEGER UNIQUE, user_id INTEGER, months INTEGER, amount INTEGER,
     full_amount INTEGER, currency TEXT, promo_id INTEGER DEFAULT 0, status TEXT, url TEXT, chat_id INTEGER DEFAULT 0,
@@ -140,6 +143,7 @@ DEFAULT_SETTINGS = {
 }
 
 _conn: sqlite3.Connection | None = None
+_transaction_conn = ContextVar("transaction_conn", default=None)
 
 
 def _secure(d: Path):
@@ -153,6 +157,9 @@ def _secure(d: Path):
 
 def conn() -> sqlite3.Connection:
     global _conn
+    active = _transaction_conn.get()
+    if active is not None:
+        return active
     if _conn is None:
         DATA.mkdir(parents=True, exist_ok=True)
         _secure(DATA)
@@ -164,7 +171,24 @@ def conn() -> sqlite3.Connection:
     return _conn
 
 
+@contextmanager
+def transaction():
+    db = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    token = _transaction_conn.set(db)
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        with db:
+            yield db
+    finally:
+        _transaction_conn.reset(token)
+        db.close()
+
+
 MIGRATIONS = [
+    ("crypto_invoices", "polled_at", "ALTER TABLE crypto_invoices ADD COLUMN polled_at REAL DEFAULT 0"),
+    ("ext_payments", "polled_at", "ALTER TABLE ext_payments ADD COLUMN polled_at REAL DEFAULT 0"),
     ("users", "phone", "ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''"),
     ("users", "forever", "ALTER TABLE users ADD COLUMN forever INTEGER DEFAULT 0"),
     ("users", "lang", "ALTER TABLE users ADD COLUMN lang TEXT DEFAULT ''"),

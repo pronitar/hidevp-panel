@@ -5,7 +5,7 @@ import re
 import time
 
 from . import promo, tg
-from .db import ex, ex_count, get_setting, prices, q, q1, set_setting
+from .db import ex, get_setting, prices, q, q1, set_setting
 
 log = logging.getLogger("payments")
 
@@ -353,22 +353,23 @@ async def crypto_loop(on_paid):
 
 
 async def _crypto_tick(on_paid):
-    now = time.time()
-    ex("UPDATE crypto_invoices SET status='expired' WHERE status='active' AND created<?", (now - INVOICE_TTL - 600,))
-    rows = q("SELECT * FROM crypto_invoices WHERE status='active' ORDER BY id LIMIT 200")
+    rows = q("SELECT * FROM crypto_invoices WHERE status='active' AND user_id IS NOT NULL ORDER BY polled_at, id LIMIT 200")
     if not rows or not load()["crypto"]["token"]:
         return
     res = await asyncio.to_thread(crypto_call, "getInvoices",
                                   {"invoice_ids": ",".join(str(r["invoice_id"]) for r in rows), "count": 200})
     items = {int(i["invoice_id"]): i for i in (res.get("items") if isinstance(res, dict) else res) or []}
+    now = time.time()
     for r in rows:
+        ex("UPDATE crypto_invoices SET polled_at=? WHERE id=?", (now, r["id"]))
         inv = items.get(int(r["invoice_id"]))
         if not inv:
+            if r["created"] < now - INVOICE_TTL - 600:
+                ex("UPDATE crypto_invoices SET status='expired' WHERE id=? AND status='active'", (r["id"],))
             continue
         st = inv.get("status")
         if st == "paid":
-            if ex_count("UPDATE crypto_invoices SET status='paid' WHERE id=? AND status='active'", (r["id"],)):
-                await on_paid(r, inv)
+            await on_paid(r)
         elif st == "expired":
             ex("UPDATE crypto_invoices SET status='expired' WHERE id=?", (r["id"],))
 
@@ -473,7 +474,10 @@ def _pl_status(c: dict, ext_id: str) -> tuple[str, int]:
     st, raw, _ = _http("GET", f"{PLATEGA_API}/transaction/{ext_id}", _pl_auth(c))
     d = _json("Platega", st, raw)
     s = str(d.get("status") or "").upper()
-    amt = int(round(float(d.get("amount") or 0) * 100))
+    details = d.get("paymentDetails") or {}
+    amt = int(round(float(details.get("amount", d.get("amount")) or 0) * 100))
+    if details.get("currency", d.get("currency", "RUB")) != "RUB":
+        return "pending", 0
     if s == "CONFIRMED":
         return "paid", amt
     if s in ("FAILED", "CANCELED", "EXPIRED", "CHARGEBACKED"):
@@ -547,14 +551,14 @@ def create_ext(provider: str, u: dict, months: int, amount: int, full: int, p: d
 
 
 async def ext_mark_paid(row: dict, amount: int, on_paid):
-    if amount and amount + 1 < row["amount"]:
-        log.warning("%s order %s: paid %s < %s", row["provider"], row["id"], amount, row["amount"])
-        ex("UPDATE ext_payments SET status='underpaid' WHERE id=?", (row["id"],))
+    if amount <= 0:
+        log.warning("%s order %s: missing or invalid paid amount", row["provider"], row["id"])
         return False
-    if ex_count("UPDATE ext_payments SET status='paid' WHERE id=? AND status IN ('pending','new')", (row["id"],)):
-        await on_paid(row)
-        return True
-    return False
+    if amount + 1 < row["amount"]:
+        log.warning("%s order %s: paid %s < %s", row["provider"], row["id"], amount, row["amount"])
+        ex("UPDATE ext_payments SET status='underpaid' WHERE id=? AND status IN ('new','pending','expired')", (row["id"],))
+        return False
+    return await on_paid(row)
 
 
 async def ext_loop(on_paid):
@@ -569,25 +573,43 @@ async def ext_loop(on_paid):
 
 async def _ext_tick(on_paid):
     now = time.time()
-    ex("UPDATE ext_payments SET status='expired' WHERE status='pending' AND created<?", (now - 2 * EXT_TTL,))
-    rows = q("SELECT * FROM ext_payments WHERE status='pending' AND provider IN ('yookassa','platega') ORDER BY id LIMIT 50")
-    if not rows:
-        return
+    ex("UPDATE ext_payments SET status='expired' WHERE status='pending' AND provider='yoomoney' AND created<?",
+       (now - 2 * EXT_TTL,))
     cfg = load()
+    for provider in ("yookassa", "platega"):
+        if configured(provider, cfg):
+            await _poll_provider(provider, cfg[provider], on_paid, now)
+
+
+async def _poll_provider(provider, cfg, on_paid, now):
+    rows = q("SELECT * FROM ext_payments WHERE status IN ('pending','underpaid') AND provider=?"
+             " AND user_id IS NOT NULL ORDER BY polled_at,id LIMIT 25", (provider,))
     for r in rows:
-        c = cfg.get(r["provider"]) or {}
-        if not configured(r["provider"], cfg):
-            continue
+        ex("UPDATE ext_payments SET polled_at=? WHERE id=?", (now, r["id"]))
         try:
-            fn = _yk_status if r["provider"] == "yookassa" else _pl_status
-            st, amt = await asyncio.to_thread(fn, c, r["ext_id"])
+            fn = _yk_status if provider == "yookassa" else _pl_status
+            st, amt = await asyncio.to_thread(fn, cfg, r["ext_id"])
         except PayError as e:
             log.warning("%s status %s: %s", r["provider"], r["ext_id"], e)
             continue
         if st == "paid":
             await ext_mark_paid(r, amt, on_paid)
         elif st == "canceled":
-            ex("UPDATE ext_payments SET status='canceled' WHERE id=? AND status='pending'", (r["id"],))
+            ex("UPDATE ext_payments SET status='canceled' WHERE id=? AND status IN ('pending','underpaid')", (r["id"],))
+
+
+def warn_unrecorded_orders():
+    sources = (
+        ("external", "ext_payments", "paid", "o.provider || ':' || COALESCE(NULLIF(o.ext_id,''),o.id)"),
+        ("crypto", "crypto_invoices", "paid", "'crypto:' || o.invoice_id"),
+        ("manual", "manual_payments", "confirmed", "'manual:' || o.id"),
+    )
+    for name, table, status, charge in sources:
+        result = q1(f"SELECT COUNT(*) AS n FROM {table} o WHERE o.status=? AND NOT EXISTS "
+                    f"(SELECT 1 FROM payments p WHERE p.tg_charge_id={charge})", (status,))
+        if result["n"]:
+            log.warning("%s: %s confirmed orders missing from payment history; verify before granting access",
+                        name, result["n"])
 
 
 def check_ext(provider: str, cfg: dict) -> str:

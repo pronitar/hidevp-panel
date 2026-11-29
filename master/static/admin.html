@@ -1383,7 +1383,7 @@ async function delBackup(name){ if(!confirm("Удалить эту копию с
 function restoreResult(r){
   const s = r.stats, rows = r.mode === "replace"
     ? `Пользователей: ${s.users}, серверов: ${s.nodes}, VPN: ${s.vpns}, промокодов: ${s.promos}, оплат: ${s.payments}`
-    : `Серверы: +${s.nodes_new} / обновлено ${s.nodes_upd}<br>VPN: +${s.vpns_new} / обновлено ${s.vpns_upd}<br>Пользователи: +${s.users_new} / обновлено ${s.users_upd}<br>Промокоды: +${s.promos_new} / обновлено ${s.promos_upd}<br>Оплаты: +${s.payments_new}<br>Настроек: ${s.settings}`;
+    : `Серверы: +${s.nodes_new} / обновлено ${s.nodes_upd}<br>VPN: +${s.vpns_new} / обновлено ${s.vpns_upd}<br>Пользователи: +${s.users_new} / обновлено ${s.users_upd}<br>Промокоды: +${s.promos_new} / обновлено ${s.promos_upd}<br>Оплаты: +${s.payments_new}<br>Заказы: +${s.orders}<br>Устройства: ${s.devices}<br>Объявления: ${s.notices}<br>Настроек: ${s.settings}`;
   modal("Данные восстановлены", `<p>${r.mode==="replace"?"Текущие данные заменены данными из копии.":"Данные из копии объединены с текущими."}</p>
     <p class="small">Состав копии: <b>${esc(partsText(r.parts))}</b></p><p class="small">${rows}</p>
     <p class="muted small">Копия от ${date(r.from_created)} (версия ${esc(r.from_version)}). Прежнее состояние сохранено: ${esc(r.auto_backup)} — его можно вернуть кнопкой «Откатить».</p>

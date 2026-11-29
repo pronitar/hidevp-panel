@@ -131,6 +131,8 @@ Hysteria2 требует Xray 26.3.27 или новее на узле — уст
 bash <(curl -fsSL https://github.com/pronitar/hidevp-panel/releases/latest/download/install.sh)
 ```
 
+Установщик проверяет манифест релиза встроенным открытым ключом Ed25519, затем скачивает и проверяет ZIP. Загружайте сам установщик из официального релиза GitHub.
+
 Вручную: скачайте `hidevp-panel-<версия>.zip` со страницы [Releases](https://github.com/pronitar/hidevp-panel/releases), загрузите в `/root` и выполните:
 
 ```bash

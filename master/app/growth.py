@@ -86,26 +86,24 @@ def ref_stats(uid: int) -> dict:
     return {"invited": r.get("c", 0), "paid": r.get("p", 0), "days": r.get("p", 0) * _int("ref_days", 7)}
 
 
-async def on_payment(bot, uid: int, amount: int):
-    if amount <= 0 or get_setting("ref_on", "0") != "1":
-        return
-    u = q1("SELECT * FROM users WHERE id=?", (uid,))
-    if not u or not u.get("ref_by") or u.get("ref_rewarded"):
-        return
-    if not ex_count("UPDATE users SET ref_rewarded=1 WHERE id=? AND ref_rewarded=0", (uid,)):
-        return
+def payment_bonus(u: dict, amount: int) -> list[tuple[int, str]]:
+    if amount <= 0 or get_setting("ref_on", "0") != "1" or not u.get("ref_by") or u.get("ref_rewarded"):
+        return []
+    ex("UPDATE users SET ref_rewarded=1 WHERE id=?", (u["id"],))
     inviter = q1("SELECT * FROM users WHERE id=?", (u["ref_by"],))
     bonus, extra = _int("ref_days", 7), _int("ref_new_days", 0)
+    messages = []
     if inviter and bonus > 0 and not inviter.get("forever"):
         core.extend_user(inviter["id"], bonus)
         if inviter.get("tg_id"):
-            await bot.notify(inviter["tg_id"], T(inviter, f"🎉 Ваш друг оплатил подписку — вам начислено {bonus} дн.",
-                                                 f"🎉 Your friend paid for a subscription — you got {bonus} days."))
+            messages.append((inviter["tg_id"], T(inviter, f"🎉 Ваш друг оплатил подписку — вам начислено {bonus} дн.",
+                                                 f"🎉 Your friend paid for a subscription — you got {bonus} days.")))
     if extra > 0 and not u.get("forever"):
-        core.extend_user(uid, extra)
+        core.extend_user(u["id"], extra)
         if u.get("tg_id"):
-            await bot.notify(u["tg_id"], T(u, f"🎁 Бонус за приглашение: +{extra} дн. к подписке.",
-                                           f"🎁 Referral bonus: +{extra} days added to your subscription."))
+            messages.append((u["tg_id"], T(u, f"🎁 Бонус за приглашение: +{extra} дн. к подписке.",
+                                           f"🎁 Referral bonus: +{extra} days added to your subscription.")))
+    return messages
 
 
 def _code() -> str:

@@ -127,7 +127,11 @@ ROLLBACK_DIR=$BASE/rollback
 
 UPDATE_URL="https://github.com/pronitar/hidevp-panel/releases/latest/download/latest.json"
 update_urls() { echo "$UPDATE_URL"; }
-pyexe() { [ -x "$MASTER/venv/bin/python" ] && echo "$MASTER/venv/bin/python" || echo python3; }
+pyexe() {
+  if [ -x "$MASTER/venv/bin/python" ]; then echo "$MASTER/venv/bin/python"
+  elif [ -x "$NODE/venv/bin/python" ]; then echo "$NODE/venv/bin/python"
+  else echo python3; fi
+}
 
 fetch_release() {
   local want=$1; shift
@@ -141,10 +145,8 @@ fetch_release() {
   done
   [ -n "$got" ] || return 1
   local key="$SRC_STORE/master/app/release_key.pub"; [ -f "$key" ] || key="$MASTER/app/release_key.pub"
-  if [ -f "$key" ] && [ -f "$SRC_STORE/verify_release.py" ]; then
-    local rc=0; "$(pyexe)" "$SRC_STORE/verify_release.py" "$d/m.json" "$key" "$d/p.zip" >/dev/null 2>&1 || rc=$?
-    [ "$rc" = 1 ] && return 2
-  fi
+  [ -f "$key" ] && [ -f "$SRC_STORE/verify_release.py" ] || return 2
+  "$(pyexe)" "$SRC_STORE/verify_release.py" "$d/m.json" "$key" "$d/p.zip" >/dev/null 2>&1 || return 2
   command -v unzip >/dev/null || apt-get install -y -qq unzip >/dev/null
   unzip -q -o "$d/p.zip" -d "$d/x" && [ -f "$d/x/hidevp-panel/install-master.sh" ] || return 1
   echo "$d/x/hidevp-panel"
