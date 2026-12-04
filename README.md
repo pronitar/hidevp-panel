@@ -41,14 +41,9 @@ The admin panel shown below uses demonstration data.
 
 ![Overview with subscription counts, server status and recent payments](docs/screenshots/overview-en.png)
 
-<details>
-<summary>Servers and statistics</summary>
-
 ![Server cards with CPU, memory, disk and traffic usage](docs/screenshots/nodes-en.png)
 
 ![Payment statistics with period filters and a daily revenue chart](docs/screenshots/stats-en.png)
-
-</details>
 
 ## Features
 
