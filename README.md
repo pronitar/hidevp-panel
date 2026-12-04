@@ -14,14 +14,31 @@
   <img src="https://img.shields.io/badge/Ubuntu%20%7C%20Debian-supported-2563eb" alt="Ubuntu | Debian">
 </p>
 
-**HideVP Panel** is a personal panel for running your own VPN service — from a single server to a network of nodes in different countries.
+**HideVP Panel** is an open-source, self-hosted VPN service management platform powered by Xray. Manage a single server or a network of nodes, users, subscriptions and payments from one web dashboard on your own infrastructure.
 
-- 🖥 **One control center.** The master panel goes on the main server, work panels on the others. All servers, connections and users are managed from a single admin panel.
-- ⚙️ **Convenient interface.** A clear admin panel in Russian and English, lots of settings and features, one-click updates and rollbacks.
-- 🤖 **Telegram bot for users.** Built in and configured right in the panel: sign-up, payment, renewal, promo codes, notices.
-- 💳 **Subscription payments.** Telegram Stars, cryptocurrency (CryptoBot), bank card and bank transfer.
+[Quick start](#quick-start) · [Features](#features) · [Releases](https://github.com/pronitar/hidevp-panel/releases) · [Feedback](https://github.com/pronitar/hidevp-panel/issues/2)
 
-Protocols: VLESS and Trojan with Reality disguise, Shadowsocks-2022 and Hysteria2. Users connect with **Happ** or **INCY** using a subscription link or their personal page.
+| Capability | What you get |
+| --- | --- |
+| Multi-node management | Central dashboard, monitoring and diagnostics |
+| VPN protocols | VLESS, Trojan, Reality, Shadowsocks-2022, Hysteria2 |
+| Users and subscriptions | Plans, device and traffic limits, personal pages |
+| Telegram and payments | Built-in bot, registration, renewals, promo codes and payments |
+| Operations | Backups, signed updates and rollback |
+
+## Quick start
+
+On a supported Ubuntu or Debian server, launch the installation menu:
+
+```bash
+bash <(curl -fsSL https://github.com/pronitar/hidevp-panel/releases/latest/download/install.sh)
+```
+
+Read the [requirements](#requirements) and [installation guide](#installation) before running the installer. You can inspect the [bootstrap script](get.sh) in this repository.
+
+## Architecture
+
+The master panel manages nodes, users and subscriptions. Happ and INCY clients connect through a subscription link or personal page.
 
 ```
             ┌──────────────────── master ────────────────────┐
