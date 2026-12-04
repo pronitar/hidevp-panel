@@ -16,7 +16,11 @@
 
 **HideVP Panel** is an open-source, self-hosted VPN service management platform powered by Xray. Manage a single server or a network of nodes, users, subscriptions and payments from one web dashboard on your own infrastructure.
 
-[Quick start](#quick-start) · [Features](#features) · [Releases](https://github.com/pronitar/hidevp-panel/releases) · [Feedback](https://github.com/pronitar/hidevp-panel/issues/2)
+[Quick start](#quick-start) · [Screenshots](#screenshots) · [Features](#features) · [Releases](https://github.com/pronitar/hidevp-panel/releases) · [Feedback](https://github.com/pronitar/hidevp-panel/issues/2)
+
+![Overview with subscription counts, server status and recent payments](docs/screenshots/overview-en.png)
+
+*Admin panel with demonstration data.*
 
 | Capability | What you get |
 | --- | --- |
@@ -53,10 +57,6 @@ The master panel manages nodes, users and subscriptions. Happ and INCY clients c
 ```
 
 ## Screenshots
-
-The admin panel shown below uses demonstration data.
-
-![Overview with subscription counts, server status and recent payments](docs/screenshots/overview-en.png)
 
 ![Server cards with CPU, memory, disk and traffic usage](docs/screenshots/nodes-en.png)
 
