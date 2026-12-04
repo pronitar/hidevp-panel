@@ -52,6 +52,16 @@ The master panel manages nodes, users and subscriptions. Happ and INCY clients c
           └──────────────┘             └──────────────┘
 ```
 
+## Screenshots
+
+The admin panel shown below uses demonstration data.
+
+![Overview with subscription counts, server status and recent payments](docs/screenshots/overview-en.png)
+
+![Server cards with CPU, memory, disk and traffic usage](docs/screenshots/nodes-en.png)
+
+![Payment statistics with period filters and a daily revenue chart](docs/screenshots/stats-en.png)
+
 ## Features
 
 ### Servers and VPN
@@ -339,6 +349,8 @@ Start with **Servers → Check**: it shows the cause of most VPN problems.
 **pronitar** — [github.com/pronitar](https://github.com/pronitar)
 
 Questions and suggestions — via [Issues](https://github.com/pronitar/hidevp-panel/issues).
+
+See the [contribution guide](CONTRIBUTING.md) for reporting bugs and submitting changes.
 
 ### Support the project
 
