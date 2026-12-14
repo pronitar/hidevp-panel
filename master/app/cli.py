@@ -135,8 +135,16 @@ def main(argv=None):
         set_setting("lang", a.lang)
         print("Language: " + a.lang)
     elif a.cmd == "set-title":
-        set_setting("panel_title", a.title.strip()[:40])
-        print(T("Название сервиса: ", "Service name: ") + get_setting("panel_title"))
+        title = a.title.strip()
+        try:
+            title.encode("utf-8")
+        except UnicodeEncodeError:
+            print(T("Название должно быть в кодировке UTF-8. Проверьте настройки терминала и повторите ввод.",
+                    "The name must be encoded in UTF-8. Check your terminal settings and try again."), file=sys.stderr)
+            return 1
+        title = title[:40]
+        set_setting("panel_title", title)
+        print(T("Название сервиса: ", "Service name: ") + title)
     elif a.cmd == "get":
         a1 = q1("SELECT username FROM admins")
         for k, v in (("url", panel_url()), ("public_url", get_setting("public_url")),
