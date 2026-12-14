@@ -8,12 +8,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from app import backup, bot, core, db, payments
+from app import backup, bot, cli, core, db, payments
 
 
 class DatabaseTest(unittest.TestCase):
@@ -33,6 +35,25 @@ class DatabaseTest(unittest.TestCase):
     def user(self, tg_id):
         return db.ex("INSERT INTO users (tg_id, uuid, token) VALUES (?, ?, ?)",
                      (tg_id, f"uuid-{tg_id}", f"token-{tg_id}"))
+
+
+class TitleCLITest(DatabaseTest):
+    def test_title_preserves_unicode_and_rejects_malformed_input(self):
+        title = "-Мой\\сервис 🛰️"
+        with redirect_stdout(StringIO()) as success:
+            self.assertIsNone(cli.main(["set-title", "--", f"  {title}  "]))
+        self.assertIn(title, success.getvalue())
+        self.assertEqual(db.get_setting("panel_title"), title)
+
+        for malformed_title in ("\udcd0", "а" * 40 + "\udcd0"):
+            with self.subTest(malformed_title=malformed_title), redirect_stderr(StringIO()) as error:
+                self.assertEqual(cli.main(["set-title", malformed_title]), 1)
+                self.assertIn("UTF-8", error.getvalue())
+                self.assertEqual(db.get_setting("panel_title"), title)
+
+        with redirect_stdout(StringIO()):
+            self.assertIsNone(cli.main(["set-title", "а" * 41]))
+        self.assertEqual(db.get_setting("panel_title"), "а" * 40)
 
 
 class PaymentTest(DatabaseTest):

@@ -44,7 +44,7 @@ has_node()   { [ -f "$NODE/data/node.json" ] && [ -f /etc/systemd/system/hidevp-
 
 ver_of() { [ -f "$1/VERSION" ] && tr -d ' \n' < "$1/VERSION" || echo "?"; }
 installed_ver() { ver_of "$SRC_STORE"; }
-mget() { hidevp-panel get 2>/dev/null | sed -n "s/^$1=//p"; }
+mget() { PYTHONUTF8=1 hidevp-panel get 2>/dev/null | sed -n "s/^$1=//p"; }
 public_ip() { curl -4 -s --max-time 6 https://api.ipify.org || hostname -I | awk '{print $1}'; }
 
 ZIP_DIR=""
@@ -513,7 +513,7 @@ menu_admin() {
     clear; line; echo -e "${B}$(m "Админка: данные и доступ" "Admin panel: credentials & access")${N}"; line
     echo -e "$(m "Адрес:" "URL:")    ${C}$(mget url)${N}"
     echo -e "$(m "Логин:" "Login:")    ${C}$(mget login)${N}"
-    echo -e "$(m "Название:" "Name:")  $(mget title)"
+    printf '%s  %s\n' "$(m "Название:" "Name:")" "$(mget title)"
     line
     echo "1) $(m "Сменить логин администратора" "Change admin login")"
     echo "2) $(m "Сменить пароль администратора" "Change admin password")"
@@ -540,7 +540,10 @@ menu_admin() {
              hidevp-panel set-port "$np" && { command -v ufw >/dev/null && ufw status | grep -q "Status: active" && ufw allow "$np"/tcp >/dev/null; restart_master; }
            else err "$(m "Порт занят или указан неверно" "Port is busy or invalid")"; fi
          fi; pause ;;
-      6) local t; t=$(ask "$(m "Название (видят пользователи):" "Name (visible to users):")"); [ -n "$t" ] && hidevp-panel set-title "$t" && restart_master; pause ;;
+      6) local t
+         if read -rp "$(m "Название (видят пользователи):" "Name (visible to users):") " t && [ -n "$t" ]; then
+           PYTHONUTF8=1 hidevp-panel set-title -- "$t" && restart_master
+         fi; pause ;;
       *) return ;;
     esac
   done
