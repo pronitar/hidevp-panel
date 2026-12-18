@@ -29,7 +29,7 @@ if __package__:
 else:
     import ovpn
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 
 BASE = Path(os.environ.get("NODE_HOME", "/opt/hidevp-panel/node"))
 DATA = BASE / "data"

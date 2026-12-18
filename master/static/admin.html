@@ -670,12 +670,18 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 function publicHttp(){
   return location.protocol === "http:" && !/^(localhost|127(?:\.\d+){3}|\[::1\])$/i.test(location.hostname);
 }
+function httpUpdateNote(rollback){
+  return rollback ? tr("При откате прежний адрес может стать недоступен. Сохраните доступ к серверу по SSH.") :
+    tr("Панель открыта по HTTP. Пароль и данные сеанса передаются без шифрования. Для защиты соединения настройте HTTPS.");
+}
 function masterHelp(){
-  return publicHttp() ? tr("Внешний HTTP-доступ после перезапуска может отключиться. Подключитесь к серверу по SSH, выполните hidevp-panel info и откройте локальный адрес через указанный SSH-туннель.") :
+  return publicHttp() ? tr("Попробуйте прежнюю ссылку после перезапуска. Если она недоступна, выполните hidevp-panel info на сервере и проверьте адрес и SSH-туннель.") :
     tr("Проверьте адрес и разрешённые IP по SSH командой hidevp-panel info.");
 }
 Object.assign(EN, {
-  "Внешний HTTP-доступ после перезапуска может отключиться. Подключитесь к серверу по SSH, выполните hidevp-panel info и откройте локальный адрес через указанный SSH-туннель.": "External HTTP access may be disabled after restart. Connect to the server via SSH, run hidevp-panel info and open the local address through the SSH tunnel shown there.",
+  "При откате прежний адрес может стать недоступен. Сохраните доступ к серверу по SSH.": "A rollback may disable the current address. Keep SSH access to the server.",
+  "Панель открыта по HTTP. Пароль и данные сеанса передаются без шифрования. Для защиты соединения настройте HTTPS.": "This panel uses HTTP. Your password and session data are sent without encryption. Configure HTTPS to protect the connection.",
+  "Попробуйте прежнюю ссылку после перезапуска. Если она недоступна, выполните hidevp-panel info на сервере и проверьте адрес и SSH-туннель.": "Try the same link after restart. If it is unavailable, run hidevp-panel info on the server to check the address and SSH tunnel.",
   "Проверьте адрес и разрешённые IP по SSH командой hidevp-panel info.": "Run hidevp-panel info over SSH to check the address and allowed IPs.",
   "Нет связи с панелью. Проверяем подключение…": "Panel unreachable. Checking the connection…",
   "Войдите в панель заново.": "Sign in to the panel again.",
@@ -718,7 +724,7 @@ function installMaster(version, rollback){
   const target = version || UPD.latest_version;
   const steps = ["Скачивание и проверка подписи пакета", "Резервная копия и установка файлов", "Перезапуск панели", "Проверка установленной версии"];
   upLock(rollback ? "Откат master-панели" : "Обновление master-панели",
-    `${rollback?"Откат до версии":"Обновление до версии"} <b class="notr">${esc(target)}</b>. Панель перезапустится и будет недоступна около минуты. Если на этом сервере есть work-панель, она тоже обновится. Подключения клиентов к другим серверам не прерываются.${publicHttp() ? "<br><strong>" + esc(masterHelp()) + "</strong>" : ""}`,
+    `${rollback?"Откат до версии":"Обновление до версии"} <b class="notr">${esc(target)}</b>. Панель перезапустится и будет недоступна около минуты. Если на этом сервере есть work-панель, она тоже обновится. Подключения клиентов к другим серверам не прерываются.${publicHttp() ? "<br><strong>" + esc(httpUpdateNote(rollback)) + "</strong>" : ""}`,
     steps, () => runMaster(version, rollback));
 }
 function upPct(p, label){

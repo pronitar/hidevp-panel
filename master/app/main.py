@@ -26,6 +26,7 @@ from .i18n import LANG, tr
 from .bot import manager as bot
 from .db import DEFAULT_SETTINGS, ex, get_setting, init_db, prices, q, q1, set_setting, transaction, telegram_enabled
 from .events import request_sync
+from .legacy_http import active_url
 from .sync import node_lock, lock_status, LAST_RUN, _agent_ok, active_users, push_state, sync_loop
 
 log = logging.getLogger("panel")
@@ -1630,7 +1631,7 @@ async def settings(request: Request):
                 v = str(d[k]).strip()
                 if k == "public_url":
                     v = v.rstrip("/")
-                    if v and not v.startswith("https://") and v != "http://127.0.0.1:" + get_setting("web_port"):
+                    if v and not v.startswith("https://") and v not in (active_url(), "http://127.0.0.1:" + get_setting("web_port")):
                         raise ApiError("Для публичного адреса требуется HTTPS")
                 if k.startswith("app_"):
                     v = validate_app_setting(k, v)
@@ -1676,6 +1677,9 @@ async def settings(request: Request):
         with transaction():
             if changes.get("scan_ban") == "0" and get_setting("scan_ban") == "1":
                 ex("UPDATE scanners SET banned_until=0")
+            if "public_url" in changes and get_setting("legacy_http") == "1" and changes["public_url"] != active_url():
+                set_setting("legacy_http", "0")
+                set_setting("listen_host", "127.0.0.1")
             for key, value in changes.items():
                 set_setting(key, value)
             if get_setting("stub_on") == "1" and not get_setting("cabinet_path"):
@@ -2121,11 +2125,42 @@ class SecurityMiddleware:
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         path = scope.get("path", "")
         peer = (scope.get("client") or ("",))[0]
-        base = scope["app"].state.base
-        if (path == base or path.startswith(base + "/")) and not admin_allowed(peer):
+        state = scope["app"].state
+        base = state.base
+        server = scope.get("server")
+        address = getattr(state, "admin_http", None)
+        direct = address is not None and server == address
+        legacy = getattr(state, "legacy_url", "")
+        local = peer in ("127.0.0.1", "::1")
+        if (direct or legacy) and any(k in ("forwarded", "x-real-ip") or k.startswith("x-forwarded-") for k in headers):
             return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
-        if scope.get("scheme") == "http" and peer not in ("127.0.0.1", "::1"):
+        if direct or (legacy and not (local and server and server[0] == "127.0.0.1")):
+            if direct:
+                host = f"{address[0]}:{address[1]}"
+                if (get_setting("public_url").startswith("https://") or
+                        not (path in (base, base + "/") or path.startswith(base + "/api/")
+                             or re.fullmatch(r"/assets/flags/[a-z]{2}\.svg", path))):
+                    return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
+            else:
+                # The actual destination can be a private IPv4 behind NAT.
+                host = legacy.removeprefix("http://")
+                if (not server or server[1] != int(host.rsplit(":", 1)[1])
+                        or server[0].startswith("127.") or active_url() != legacy):
+                    return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
+            hosts = [v for k, v in scope["headers"] if k.lower() == b"host"]
+            origins = [v for k, v in scope["headers"] if k.lower() == b"origin"]
+            # Browsers omit the default HTTP port when serializing Host and Origin.
+            names = {host.encode()}
+            if host.endswith(":80"):
+                names.add(host[:-3].encode())
+            if (scope.get("scheme") != "http" or len(hosts) != 1 or hosts[0] not in names
+                    or (scope["method"] not in ("GET", "HEAD", "OPTIONS") and origins
+                        and (len(origins) != 1 or origins[0] not in {b"http://" + name for name in names}))):
+                return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
+        elif scope.get("scheme") == "http" and not local:
             return await JSONResponse({"error": "HTTPS required"}, status_code=403)(scope, receive, send)
+        if (direct or path == base or path.startswith(base + "/")) and not admin_allowed(peer):
+            return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
         if scope["method"] not in ("GET", "HEAD", "OPTIONS") and "/api/" in path:
             origin = headers.get("origin", "")
             if origin and origin != "null":
@@ -2177,7 +2212,7 @@ def _prune(d: dict, window: int):
             d.pop(k, None)
 
 
-def build_app() -> Starlette:
+def build_app(admin_http=None) -> Starlette:
     init_db()
     base = "/" + get_setting("web_path").strip("/")
 
@@ -2286,4 +2321,6 @@ def build_app() -> Starlette:
     app = Starlette(routes=routes, lifespan=lifespan, middleware=[Middleware(SecurityMiddleware)],
                     exception_handlers={404: not_found_handler, 405: not_found_handler})
     app.state.base = base
+    app.state.admin_http = admin_http
+    app.state.legacy_url = active_url() if not admin_http else ""
     return app

@@ -4,6 +4,11 @@ HV_LANG="${HV_LANG:-$(cat /opt/hidevp-panel/lang 2>/dev/null || echo ru)}"
 m() { [ "$HV_LANG" = en ] && printf '%s' "$2" || printf '%s' "$1"; }
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$SRC/ports.sh"
+# Older web launchers run master even when the work installer exits with an error.
+if [ -z "${HV_STAGED:-}" ] && master_web_update; then
+  mkdir "${HV_ORIG_SRC:-$SRC}/.work-pending"
+fi
 if [ -z "${HV_STAGED:-}" ] && [ "$(id -u)" -eq 0 ]; then
   HV_STAGED=$(mktemp -d /var/tmp/hidevp-inst.XXXXXX)
   cp -r "$SRC/." "$HV_STAGED/"
@@ -18,10 +23,16 @@ command -v apt-get >/dev/null || { echo "$(m "Нужна Ubuntu 22.04+/Debian 11
 
 progress() { if [ -n "${HV_PROGRESS:-}" ]; then echo "@@P node $1"; fi; }
 need_pkgs() { local p; for p in "$@"; do dpkg -s "$p" >/dev/null 2>&1 || return 0; done; return 1; }
+
 # Upgrade logs created by older releases may contain connection details.
 for update_log in /var/log/hidevp-update.log /var/log/hidevp-node-update.log; do
   if [ -f "$update_log" ] && [ ! -L "$update_log" ]; then chmod 600 "$update_log"; fi
 done
+if [ -f /opt/hidevp-panel/master/data/panel.db ]; then
+  check_master_access || exit $?
+  legacy_http check || exit 78
+fi
+
 progress 5
 echo ">>> $(m "Установка пакетов" "Installing packages")"
 export DEBIAN_FRONTEND=noninteractive
@@ -40,10 +51,6 @@ if ! [ -x /usr/sbin/openvpn ]; then
 fi
 progress 20
 
-. "$SRC/ports.sh"
-if [ -f /opt/hidevp-panel/master/data/panel.db ]; then
-  check_master_access || exit $?
-fi
 check_other_vpn
 
 # Restrict the very first connection before starting the API.
@@ -213,6 +220,13 @@ if ! systemctl is-active --quiet xray ||
   exit 1
 fi
 progress 90
+
+# Leave the rollback source intact until master has verified the new listener.
+if master_web_update; then
+  rmdir "${HV_ORIG_SRC:-$SRC}/.work-pending"
+  progress 100
+  exit 0
+fi
 
 mkdir -p /opt/hidevp-panel; echo "$HV_LANG" > /opt/hidevp-panel/lang
 STORE=/opt/hidevp-panel/src

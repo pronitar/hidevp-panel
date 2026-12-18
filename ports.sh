@@ -68,7 +68,16 @@ check_existing_vpn_ports() {
   return 0
 }
 
-# Both installers replace the shared source tree on a combined host.
+# The web launcher extracts master updates here, including combined updates.
+# Standalone work updates use the node data directory instead.
+master_web_update() {
+  [[ "${HV_PROGRESS:-}" == 1 && "${HV_ORIG_SRC:-$SRC}" == /opt/hidevp-panel/master/data/updates/src-* ]]
+}
+
+legacy_http() {
+  (cd "$SRC/master" && PANEL_HOME=/opt/hidevp-panel/master python3 -B -m app.legacy_http "$1")
+}
+
 check_master_access() {
 # An unattended HTTPS upgrade must not lock the administrator out.
 (cd "$SRC/master" && PANEL_HOME=/opt/hidevp-panel/master python3 -B -c '

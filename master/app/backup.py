@@ -15,7 +15,7 @@ from .db import DATA, DB_PATH, SCHEMA, MIGRATIONS, conn, get_setting, migrate_us
 BACKUP_DIR = DATA / "backups"
 KEEP_AUTO = 10
 PERIODS = {"day": 86400, "week": 7 * 86400, "month": 30 * 86400}
-ACCESS_SETTINGS = ("web_port", "web_path", "listen_host", "public_url", "admin_allow")
+ACCESS_SETTINGS = ("web_port", "web_path", "listen_host", "public_url", "admin_allow", "legacy_http")
 MAX_SIZE = 100 * 1024 * 1024
 PARTS = {
     "users": ("users", "devices"),
@@ -256,6 +256,7 @@ def restore(data: bytes, mode: str) -> dict:
         if mode == "replace" and parts == ALL_PARTS:
             migrate_users(src, floor)
         keep_settings = {k: get_setting(k) for k in ACCESS_SETTINGS}
+        keep_settings["legacy_http"] = keep_settings["legacy_http"] or "0"
         if not keep_settings["admin_allow"].strip():
             keep_settings["admin_allow"] = "local"
         admins = [dict(r) for r in dst.execute("SELECT * FROM admins")]

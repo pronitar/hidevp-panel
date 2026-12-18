@@ -25,14 +25,27 @@ free_port() { local p; while :; do p=$(shuf -i 20000-60000 -n 1); port_busy "$p"
 
 progress() { if [ -n "${HV_PROGRESS:-}" ]; then echo "@@P master $1"; fi; }
 need_pkgs() { local p; for p in "$@"; do dpkg -s "$p" >/dev/null 2>&1 || return 0; done; return 1; }
+
 # Upgrade logs created by older releases may contain connection details.
 for update_log in /var/log/hidevp-update.log /var/log/hidevp-node-update.log; do
   if [ -f "$update_log" ] && [ ! -L "$update_log" ]; then chmod 600 "$update_log"; fi
 done
+. "$SRC/ports.sh"
+if master_web_update && [ -d "${HV_ORIG_SRC:-$SRC}/.work-pending" ]; then
+  echo "$(m "Обновление work не завершилось. Установка master остановлена." "Work update incomplete. Master installation stopped.")" >&2
+  exit 78
+fi
+if [ -f "$DEST/data/panel.db" ]; then
+  check_master_access || exit $?
+  legacy_http check || exit 78
+fi
+
 progress 5
 say "$(m "Установка пакетов" "Installing packages")"
 export DEBIAN_FRONTEND=noninteractive
-PKGS=(python3 python3-venv python3-pip curl openssl iproute2 dnsutils)
+PKGS=(python3 python3-venv python3-pip curl openssl iproute2)
+# Existing web installs use the saved address. Only domain setup needs DNS tools.
+if { [ -t 0 ] || [ -n "$DOMAIN" ]; } && ! command -v dig >/dev/null; then PKGS+=(dnsutils); fi
 if need_pkgs "${PKGS[@]}"; then
   apt-get update -qq || echo "!!! $(m "apt-get update завершился с ошибкой (сломанный сторонний репозиторий?) — продолжаю" "apt-get update failed (broken third-party repo?) — continuing")"
   apt-get install -y -qq "${PKGS[@]}" >/dev/null
@@ -41,44 +54,22 @@ else
 fi
 progress 20
 
-. "$SRC/ports.sh"
 NODE_STATE=/opt/hidevp-panel/node/data/state.json
 vpn_uses_port() { [ -f "$NODE_STATE" ] && grep -q "\"port\": *$1[,}]" "$NODE_STATE"; }
 port_busy_or_vpn() { port_busy "$1" || vpn_uses_port "$1"; }
 
-PUBLIC_IP=$(curl -4 -s --max-time 8 https://api.ipify.org || true)
-[ -n "$PUBLIC_IP" ] || PUBLIC_IP=$(hostname -I | awk '{print $1}')
-
-check_master_access || exit $?
-
-say "$(m "Копирование файлов в" "Copying files to") $DEST"
-mkdir -p "$DEST"
-RELKEY=""; [ -f "$DEST/app/release_key.pub" ] && RELKEY=$(cat "$DEST/app/release_key.pub")
-rm -rf "$DEST/app" "$DEST/static"
-cp -r "$SRC/master/app" "$SRC/master/static" "$SRC/master/requirements.txt" "$DEST/"
-[ -n "$RELKEY" ] && [ ! -f "$DEST/app/release_key.pub" ] && echo "$RELKEY" > "$DEST/app/release_key.pub"
-cp "$SRC/VERSION" "$DEST/VERSION" 2>/dev/null || true
-progress 35
-REQ_SUM=$(sha256sum "$DEST/requirements.txt" | cut -c1-64)
-if [ ! -x "$DEST/venv/bin/python" ]; then
-  python3 -m venv "$DEST/venv"
-  "$DEST/venv/bin/pip" install -q --upgrade pip
+PUBLIC_IP=""
+if [ -z "${HV_PROGRESS:-}" ] || [ -n "$DOMAIN" ] || [ -t 0 ]; then
+  PUBLIC_IP=$(curl -4 -s --max-time 8 https://api.ipify.org || true)
+  [ -n "$PUBLIC_IP" ] || PUBLIC_IP=$(hostname -I | awk '{print $1}')
 fi
-if [ "$(cat "$DEST/venv/.hidevp-req" 2>/dev/null)" != "$REQ_SUM" ]; then
-  say "$(m "Установка зависимостей Python" "Installing Python dependencies")"
-  "$DEST/venv/bin/pip" install -q -r "$DEST/requirements.txt"
-  echo "$REQ_SUM" > "$DEST/venv/.hidevp-req"
-fi
-progress 55
 
-cat > /usr/local/bin/hidevp-panel <<EOF
-#!/bin/bash
-cd $DEST && PANEL_HOME=$DEST exec $DEST/venv/bin/python -m app.cli "\$@"
-EOF
-chmod +x /usr/local/bin/hidevp-panel
+if [ ! -f "$DEST/data/panel.db" ]; then
+  check_master_access || exit $?
+fi
 
 setting() {
-  "$DEST/venv/bin/python" -c "import sqlite3,sys
+  python3 -c "import sqlite3,sys
 try:
     r=sqlite3.connect('$DEST/data/panel.db').execute('SELECT value FROM settings WHERE key=?',(sys.argv[1],)).fetchone()
     print(r[0] if r else '')
@@ -86,7 +77,7 @@ except Exception: print('')" "$1"
 }
 ADMINS=0
 if [ -f "$DEST/data/panel.db" ]; then
-  ADMINS=$("$DEST/venv/bin/python" -c "import sqlite3;print(sqlite3.connect('$DEST/data/panel.db').execute('SELECT COUNT(*) FROM admins').fetchone()[0])" 2>/dev/null || echo 0)
+  ADMINS=$(python3 -c "import sqlite3;print(sqlite3.connect('$DEST/data/panel.db').execute('SELECT COUNT(*) FROM admins').fetchone()[0])" 2>/dev/null || echo 0)
 fi
 FIRST=1; [ "$ADMINS" != "0" ] && FIRST=0
 
@@ -115,6 +106,37 @@ if [ -n "$DOMAIN" ]; then
   WWW=""
   [ "$(dig +short A "www.$DOMAIN" | tail -1)" = "$PUBLIC_IP" ] && WWW="www.$DOMAIN"
 fi
+
+EXPECT_HTTP=skip
+if [ -z "$DOMAIN" ]; then
+  EXPECT_HTTP=$(legacy_http prepare) || exit 78
+fi
+
+say "$(m "Копирование файлов в" "Copying files to") $DEST"
+mkdir -p "$DEST"
+RELKEY=""; [ -f "$DEST/app/release_key.pub" ] && RELKEY=$(cat "$DEST/app/release_key.pub")
+rm -rf "$DEST/app" "$DEST/static"
+cp -r "$SRC/master/app" "$SRC/master/static" "$SRC/master/requirements.txt" "$DEST/"
+[ -n "$RELKEY" ] && [ ! -f "$DEST/app/release_key.pub" ] && echo "$RELKEY" > "$DEST/app/release_key.pub"
+cp "$SRC/VERSION" "$DEST/VERSION" 2>/dev/null || true
+progress 35
+REQ_SUM=$(sha256sum "$DEST/requirements.txt" | cut -c1-64)
+if [ ! -x "$DEST/venv/bin/python" ]; then
+  python3 -m venv "$DEST/venv"
+  "$DEST/venv/bin/pip" install -q --upgrade pip
+fi
+if [ "$(cat "$DEST/venv/.hidevp-req" 2>/dev/null)" != "$REQ_SUM" ]; then
+  say "$(m "Установка зависимостей Python" "Installing Python dependencies")"
+  "$DEST/venv/bin/pip" install -q -r "$DEST/requirements.txt"
+  echo "$REQ_SUM" > "$DEST/venv/.hidevp-req"
+fi
+progress 55
+
+cat > /usr/local/bin/hidevp-panel <<EOF
+#!/bin/bash
+cd $DEST && PANEL_HOME=$DEST exec $DEST/venv/bin/python -m app.cli "\$@"
+EOF
+chmod +x /usr/local/bin/hidevp-panel
 
 cat > /etc/systemd/system/hidevp-panel.service <<EOF
 [Unit]
@@ -309,6 +331,8 @@ sleep 2
 progress 85
 systemctl is-active --quiet hidevp-panel || { journalctl -u hidevp-panel -n 30 --no-pager; die "$(m "Панель не запустилась (лог выше)." "The panel failed to start (log above).")"; }
 
+HIDEVP_EXPECT_HTTP="$EXPECT_HTTP" legacy_http verify || exit 1
+
 mkdir -p /opt/hidevp-panel; echo "$HV_LANG" > /opt/hidevp-panel/lang
 STORE=/opt/hidevp-panel/src
 if [ "$(readlink -f "${HV_ORIG_SRC:-$SRC}")" != "$STORE" ]; then
@@ -345,9 +369,11 @@ else
 fi
 if [[ "$(setting public_url)" == https://* ]]; then
   echo "  $(m "Сайт для пользователей (вход по номеру):" "User website (phone login):") $(setting public_url)/"
+elif [ "$EXPECT_HTTP" = legacy ]; then
+  echo "$(m "Сохранён прежний HTTP-адрес. Соединение не зашифровано. Для защиты данных подключите HTTPS." "The previous HTTP address was preserved. Traffic is unencrypted. Configure HTTPS to protect your data.")"
 else
   PORT=$(setting web_port)
-  echo "$(m "Публичный HTTP отключён. Для личных ссылок подключите домен с HTTPS. Для входа запустите на своём компьютере и оставьте окно открытым" "Public HTTP is disabled. User links require HTTPS. Run on your computer and leave the terminal open")"
+  echo "$(m "Для входа через SSH запустите на своём компьютере и оставьте окно открытым" "For SSH access, run on your computer and leave the terminal open")"
   echo "ssh -N -L $PORT:127.0.0.1:$PORT root@$PUBLIC_IP"
   echo "$(m "Затем откройте локальный адрес панели, указанный выше." "Then open the local panel URL shown above.")"
 fi
