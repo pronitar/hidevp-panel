@@ -167,7 +167,8 @@ def cabinet_url() -> str:
 
 
 def public_url() -> str:
-    return (get_setting("public_url") or "").rstrip("/")
+    from .ip_https import effective_url
+    return effective_url((get_setting("public_url") or "").rstrip("/"))
 
 
 def user_page_url(u) -> str:

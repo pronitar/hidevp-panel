@@ -4,6 +4,15 @@ import re
 LANG: contextvars.ContextVar[str] = contextvars.ContextVar("lang", default="ru")
 
 EXACT = {
+    "Войдите напрямую по публичному IPv4 панели": "Sign in directly at the panel's public IPv4 address",
+    "Требуется JSON": "JSON required",
+    "Дождитесь завершения текущей операции": "Wait for the current operation to finish",
+    "Подтвердите условия выпуска сертификата": "Accept the certificate issuance terms",
+    "Повторите попытку через минуту": "Try again in one minute",
+    "Подтвердите переход на HTTP": "Confirm switching to HTTP",
+    "Проверьте выбранный протокол": "Check the selected protocol",
+    "Измените адрес через SSH": "Change the address over SSH",
+    "Перед откатом на старую версию отключите HTTPS по IP": "Disable IP HTTPS before rolling back to an older version",
     "Требуется вход": "Login required",
     "Слишком много попыток. Подождите 10 минут.": "Too many attempts. Wait 10 minutes.",
     "Неверный логин или пароль": "Wrong login or password",
