@@ -65,6 +65,35 @@ class XrayPermissionsTest(unittest.TestCase):
             self.assertEqual(config.read_text(), "old")
             self.assertEqual(list(Path(d).iterdir()), [config])
 
+    def test_console_restart_preserves_permissions(self):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash unavailable")
+        source = (ROOT / "hidevp.sh").read_text(encoding="utf-8")
+        script = source[source.index("xray_fix_perms()"):source.index("xray_restart()")]
+        script = script.replace("/etc/systemd/system/xray.service.d", "./unit")
+        script = script.replace("/var/log/xray", "./logs").replace("/usr/local/etc/xray", "./config")
+        for failure in (0, 1):
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / "config").mkdir()
+                (Path(d) / "config/config.json").write_text("{}")
+                mocks = f"""systemctl() {{ case "$3" in User) echo svc;; Group) echo custom;; esac; }}
+chown() {{ echo "$1" >> owners; }}
+chmod() {{ echo "$*" >> modes; }}
+setpriv() {{ return {failure}; }}
+"""
+                result = subprocess.run([bash, "-c", mocks + script + "xray_fix_perms || exit 1"],
+                                        cwd=d, capture_output=True)
+                self.assertEqual(result.returncode, failure, result.stderr)
+                self.assertEqual((Path(d) / "owners").read_text().splitlines(), ["svc:custom", "root:custom"])
+                modes = (Path(d) / "modes").read_text().splitlines()
+                self.assertIn("750 ./logs", modes)
+                self.assertIn("640 ./logs/access.log ./logs/error.log", modes)
+                self.assertIn("640 ./config/config.json", modes)
+                conf = (Path(d) / "unit/hidevp-logs.conf").read_text()
+                self.assertIn("LogsDirectoryMode=0750", conf)
+                self.assertIn("UMask=0027", conf)
+
     def test_install_checks(self):
         bash = shutil.which("bash")
         if not bash:

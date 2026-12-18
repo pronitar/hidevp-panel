@@ -64,7 +64,9 @@ if [ -x /usr/local/bin/xray ] && [ "${XRAY_REINSTALL:-0}" != 1 ]; then
   echo ">>> $(m "Xray-core уже установлен:" "Xray-core is already installed:") $(/usr/local/bin/xray version 2>/dev/null | head -1 | awk '{print $2}')"
 else
   echo ">>> $(m "Установка Xray-core (официальный скрипт XTLS)" "Installing Xray-core (official XTLS script)")"
-  (umask 022; bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install >/dev/null)
+  script=$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)
+  [ -n "$script" ] || { echo "Empty Xray installer" >&2; exit 1; }
+  (umask 022; bash -c "$script" @ install >/dev/null)
 fi
 mkdir -p /etc/systemd/system/xray.service.d
 printf '[Service]\nLogsDirectory=xray\nLogsDirectoryMode=0750\nUMask=0027\n' > /etc/systemd/system/xray.service.d/hidevp-logs.conf

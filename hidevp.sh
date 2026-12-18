@@ -273,20 +273,37 @@ menu_rollback() {
 
 xray_ver() { /usr/local/bin/xray version 2>/dev/null | head -1 | awk '{print $2}'; }
 
-xray_fix_perms() {
-  mkdir -p /etc/systemd/system/xray.service.d
-  printf '[Service]\nLogsDirectory=xray\nLogsDirectoryMode=0755\n' > /etc/systemd/system/xray.service.d/hidevp-logs.conf
-  systemctl daemon-reload
-  local xu; xu=$(systemctl show -p User --value xray 2>/dev/null); [ -n "$xu" ] || xu=nobody
-  mkdir -p /var/log/xray; touch /var/log/xray/access.log /var/log/xray/error.log
-  chown -R "$xu": /var/log/xray 2>/dev/null || chown -R nobody /var/log/xray
-}
+xray_fix_perms() (
+  XDIR=/usr/local/etc/xray
+  XCONF=$XDIR/config.json
+  mkdir -p /etc/systemd/system/xray.service.d || exit 1
+  printf '[Service]\nLogsDirectory=xray\nLogsDirectoryMode=0750\nUMask=0027\n' > /etc/systemd/system/xray.service.d/hidevp-logs.conf || exit 1
+  systemctl daemon-reload || exit 1
+  XUSER=$(systemctl show -p User --value xray) || exit 1
+  XUSER=${XUSER:-root}
+  XGROUP=$(systemctl show -p Group --value xray) || exit 1
+  if [ -z "$XGROUP" ]; then XGROUP=$(id -g "$XUSER") || exit 1; fi
+  mkdir -p /var/log/xray || exit 1
+  touch /var/log/xray/access.log /var/log/xray/error.log || exit 1
+  chown "$XUSER:$XGROUP" /var/log/xray /var/log/xray/{access,error}.log || exit 1
+  chmod 750 /var/log/xray || exit 1
+  chmod 640 /var/log/xray/{access,error}.log || exit 1
+  chmod 600 "$XCONF" || exit 1
+  chown "root:$XGROUP" "$XCONF" "$XDIR" || exit 1
+  chmod 750 "$XDIR" || exit 1
+  chmod 640 "$XCONF" || exit 1
+  setpriv --reuid "$XUSER" --regid "$XGROUP" --clear-groups test -r "$XCONF" || {
+    echo "Xray ($XUSER:$XGROUP) cannot read $XCONF" >&2
+    exit 1
+  }
+)
 
 xray_restart() {
-  xray_fix_perms
-  systemctl restart xray; sleep 2
+  xray_fix_perms || return 1
+  systemctl restart xray || return 1
+  sleep 2
   if active xray; then ok "$(m "Xray перезапущен" "Xray restarted") ($(xray_ver))"
-  else err "$(m "Xray не запустился. Последние строки лога:" "Xray failed to start. Last log lines:")"; journalctl -u xray -n 12 --no-pager -o cat; fi
+  else err "$(m "Xray не запустился. Последние строки лога:" "Xray failed to start. Last log lines:")"; journalctl -u xray -n 12 --no-pager -o cat; return 1; fi
 }
 
 xray_reinstall() {
@@ -294,15 +311,15 @@ xray_reinstall() {
   local cfg=/usr/local/etc/xray/config.json bak=""
   [ -f "$cfg" ] && { bak=$(mktemp); cp "$cfg" "$bak"; }
   echo "$(m "Загрузка и установка Xray (github.com)…" "Downloading and installing Xray (github.com)…")"
-  if ! bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install --force >/tmp/hidevp-xray-install.log 2>&1; then
+  if ! (umask 022; script=$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh) && [ -n "$script" ] && bash -c "$script" @ install --force) >/tmp/hidevp-xray-install.log 2>&1; then
     err "$(m "Установка не удалась (нет доступа к GitHub?). Лог: /tmp/hidevp-xray-install.log" "Install failed (no access to GitHub?). Log: /tmp/hidevp-xray-install.log")"
     tail -5 /tmp/hidevp-xray-install.log; [ -n "$bak" ] && rm -f "$bak"; return
   fi
   [ -n "$bak" ] && { cp "$bak" "$cfg"; rm -f "$bak"; }
   rm -f "$NODE/data/config.sha256"
   systemctl enable xray >/dev/null 2>&1
-  xray_restart
-  systemctl restart hidevp-node 2>/dev/null
+  xray_restart || return 1
+  systemctl restart hidevp-node 2>/dev/null || return 1
   ok "$(m "Готово. Нажмите в админке «Перезагрузить панель», чтобы сразу отправить настройки на узел." "Done. Press “Reload panel” in the admin panel to push the settings to the node right away.")"
 }
 
@@ -646,7 +663,7 @@ menu_installed() {
     imaster) install_master; pause ;;
     inode)   install_node; pause ;;
     restart) has_master && restart_master
-             has_node && { xray_fix_perms; systemctl restart hidevp-node xray; sleep 2; echo -e "$(m "Узел:" "Node:") $(st hidevp-node)  Xray: $(st xray)"; }
+             has_node && xray_fix_perms && { systemctl restart hidevp-node xray; sleep 2; echo -e "$(m "Узел:" "Node:") $(st hidevp-node)  Xray: $(st xray)"; }
              pause ;;
     logs)    echo "1) master  2) $(m узел node)  3) Xray"
              case $(CHOICE) in
