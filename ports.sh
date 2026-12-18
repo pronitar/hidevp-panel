@@ -67,3 +67,17 @@ check_existing_vpn_ports() {
   [ "$bad" = 1 ] && echo "    $(m "Остановите эту программу или поменяйте порт VPN в админке (вкладка VPN)." "Stop that program or change the VPN port in the admin panel (VPN tab).")"
   return 0
 }
+
+# Both installers replace the shared source tree on a combined host.
+check_master_access() {
+# An unattended HTTPS upgrade must not lock the administrator out.
+(cd "$SRC/master" && PANEL_HOME=/opt/hidevp-panel/master python3 -B -c '
+import sys
+from app.db import admin_install_ready
+try:
+    ready = admin_install_ready(sys.stdin.isatty())
+except ValueError as exc:
+    sys.exit(str(exc))
+sys.exit(0 if ready else 2)
+') || { echo "$(m "Проверьте доступ к панели. Для HTTPS без списка адресов запустите обновление вручную через SSH или из каталога релиза, заменив 192.0.2.10 своим IP:" "Check panel access. For HTTPS without an allowlist, update manually over SSH or run from the release directory, replacing 192.0.2.10 with your IP:") sudo env ADMIN_IP=192.0.2.10 bash install-master.sh" >&2; return 78; }
+}

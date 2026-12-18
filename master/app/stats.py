@@ -7,7 +7,7 @@ from . import payments
 from .core import user_status
 from .db import q
 
-METHODS = ("stars", "card", "crypto", "manual", "promo")
+METHODS = (*payments.METHOD_NAMES, "promo")
 
 
 def _filters(f: dict) -> tuple[str, list]:
@@ -91,7 +91,9 @@ def report(f: dict) -> dict:
         b["sum"] += r["amount"]
     by_plan = {}
     for r in rows:
-        b = by_plan.setdefault(r["months"], {"months": r["months"], "count": 0, "sums": {}})
+        days = r["days"] or (r["months"] or 0) * 30
+        b = by_plan.setdefault(days, {"months": r["months"] or 0, "days": days if days % 30 else 0,
+                                      "count": 0, "sums": {}})
         b["count"] += 1
         if r["amount"] > 0:
             b["sums"][r["cur"]] = b["sums"].get(r["cur"], 0) + r["amount"]
@@ -113,7 +115,7 @@ def report(f: dict) -> dict:
 
     urows = q("SELECT * FROM users")
     first_ts = min([u["created"] or time.time() for u in urows] + [time.time()])
-    new_users = [u for u in urows if f["from"] <= (u["created"] or 0) < f["to"]]
+    new_users = [u for u in urows if u["created"] and f["from"] <= u["created"] < f["to"]]
     st = {}
     for u in urows:
         s = user_status(u)
@@ -143,10 +145,10 @@ def report(f: dict) -> dict:
         "series": {"revenue": {c: [v[k] for k in labels] for c, v in rev.items()},
                    "payments": [cnt[k] for k in labels], "new_users": [nu[k] for k in labels]},
         "by_method": sorted(by_method.values(), key=lambda b: -b["count"]),
-        "by_plan": sorted(by_plan.values(), key=lambda b: b["months"]),
+        "by_plan": sorted(by_plan.values(), key=lambda b: b["days"] or b["months"] * 30),
         "by_promo": promo_rows, "top_users": top_list,
         "payments": [{"id": r["id"], "created": r["created"], "user_id": r["user_id"], "name": r["name"] or "",
-                      "tg_username": r["tg_username"] or "", "months": r["months"], "amount": r["amount"],
+                      "tg_username": r["tg_username"] or "", "months": r["months"], "days": r["days"], "amount": r["amount"],
                       "currency": r["cur"], "method": r["m"], "text": payments.fmt(r["amount"], r["cur"])} for r in rows[:300]],
         "currencies": sorted({r["currency"] for r in q("SELECT DISTINCT COALESCE(currency,'XTR') currency FROM payments")}),
     }
@@ -166,11 +168,11 @@ def export_csv(f: dict) -> str:
     buf = io.StringIO()
     w = csv.writer(buf, delimiter=";")
     w.writerow(["id", "date", "user_id", "name", "username", "telegram_id", "phone", "months", "method", "currency",
-                "amount", "full_amount", "promo_id", "charge_id"])
+                "amount", "full_amount", "promo_id", "charge_id", "days", "recorded_by"])
     for r in rows:
         amount = r["amount"] if r["cur"] == "XTR" else f"{r['amount'] / 100:.2f}"
         full = (r["full_amount"] or 0) if r["cur"] == "XTR" else f"{(r['full_amount'] or 0) / 100:.2f}"
         w.writerow([_cell(v) for v in (r["id"], datetime.fromtimestamp(r["created"], tz).strftime("%Y-%m-%d %H:%M"), r["user_id"],
                     r["name"] or "", r["tg_username"] or "", r["tg_id"] or "", r["phone"] or "", r["months"], r["m"],
-                    r["cur"], amount, full, r["promo_id"] or 0, r["tg_charge_id"] or "")])
+                    r["cur"], amount, full, r["promo_id"] or 0, r["tg_charge_id"] or "", r["days"] or (r["months"] or 0) * 30, r["recorded_by"] or "")])
     return "﻿" + buf.getvalue()

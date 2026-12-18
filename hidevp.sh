@@ -107,13 +107,13 @@ install_master() {
   line; echo -e "${B}$(m "Установка master-панели" "Installing the master panel")${N}"; line
   echo "$(m "Домен нужен для HTTPS и входа пользователей по номеру." "A domain enables HTTPS and phone login for users.")"
   echo "$(m "A-запись домена должна указывать на:" "The domain's A record must point to:") $(public_ip)"
-  local d; d=$(ask "$(m "Домен (Enter — без домена, http://IP:порт):" "Domain (Enter — no domain, http://IP:port):")")
+  local d; d=$(ask "$(m "Домен (Enter — без домена, доступ через SSH):" "Domain (Enter — no domain, SSH access):")")
   run_installer master DOMAIN="${d:-none}"
 }
 
 install_node() {
   line; echo -e "${B}$(m "Установка work-панели (узел)" "Installing the work panel (node)")${N}"; line
-  run_installer node
+  run_installer node MASTER_IP="${MASTER_IP:-}"
 }
 
 node_ver()   { sed -n 's/^VERSION = "\(.*\)"/\1/p' "$NODE/agent.py" 2>/dev/null; }
@@ -178,9 +178,12 @@ apply_src() {
   [ -n "${HV_ROLLBACK:-}" ] && backup_db
   if [[ " ${todo[*]} " == *" node "* ]]; then
     line; echo -e "${B}$(m "Установка work-панели" "Installing the work panel") $(agent_of "$src")${N}"
+    if [ ! -f "$src/node/ovpn.py" ] && [ -f "$NODE/ovpn.py" ]; then
+      systemctl stop hidevp-node && ovpn_cleanup || return 1
+    fi
     if ( cd "$src" && HV_LANG="$HV_LANG" bash install-node.sh </dev/null ) && active hidevp-node; then res_node=ok; else res_node=fail; fi
   fi
-  if [[ " ${todo[*]} " == *" master "* ]]; then
+  if [ "$res_node" != fail ] && [[ " ${todo[*]} " == *" master "* ]]; then
     line; echo -e "${B}$(m "Установка master-панели" "Installing the master panel") $(ver_of "$src")${N}"
     if ( cd "$src" && HV_LANG="$HV_LANG" DOMAIN="" bash install-master.sh </dev/null ) && active hidevp-panel; then res_master=ok; else res_master=fail; fi
   fi
@@ -190,6 +193,7 @@ apply_src() {
   [ -n "$res_node" ] && { [ "$res_node" = ok ] && ok "$(m "Work-панель:" "Work panel:") $(node_ver), Xray: $(st xray)" \
                                              || err "$(m "Work-панель: ошибка (journalctl -u hidevp-node -n 30)" "Work panel: failed (journalctl -u hidevp-node -n 30)")"; }
   has_master && echo "$(m "Work-панели на других серверах: админка → Обновления (или hidevp → Обновить панель на том сервере)." "Work panels on other servers: admin panel → Updates (or hidevp → Update on that server).")"
+  [ "$res_master" != fail ] && [ "$res_node" != fail ]
 }
 
 offer_src() {
@@ -315,10 +319,12 @@ menu_xray() {
     echo "2) $(m "Переустановить / обновить Xray-core" "Reinstall / update Xray-core")"
     echo "3) $(m "Лог Xray (последние 40 строк)" "Xray log (last 40 lines)")"
     echo "4) $(m "Проверить конфигурацию" "Test the configuration")"
-    echo "5) $(m "Открыть API work-панели (если сменился IP master-панели)" "Open the work panel API (if the master panel IP changed)")"
+    echo "5) $(m "Изменить IP master-панели для API work" "Change master IP for the work API")"
+    echo "6) $(m "Включить маршрутизацию IPv4 для OpenVPN" "Enable IPv4 forwarding for OpenVPN")"
     echo "0) $(m "Назад" "Back")"
     case $(CHOICE) in
       5) api_unlock; pause ;;
+      6) ovpn_forward; pause ;;
       1) xray_restart; pause ;;
       2) xray_reinstall; pause ;;
       3) journalctl -u xray -n 40 --no-pager -o cat; pause ;;
@@ -328,18 +334,32 @@ menu_xray() {
   done
 }
 
-api_unlock() {
-  local port t
-  port=$(python3 -c "import json;print(json.load(open('/opt/hidevp-panel/node/data/node.json'))['port'])" 2>/dev/null)
-  [ -n "$port" ] || { err "$(m "Work-панель не найдена" "Work panel not found")"; return; }
-  for t in iptables ip6tables; do
-    command -v $t >/dev/null || continue
-    while $t -w -C INPUT -p tcp --dport "$port" -j HIDEVP-API 2>/dev/null; do $t -w -D INPUT -p tcp --dport "$port" -j HIDEVP-API; done
-    $t -w -F HIDEVP-API 2>/dev/null; $t -w -X HIDEVP-API 2>/dev/null
-  done
-  rm -f /opt/hidevp-panel/node/data/api_lock.json
-  ok "$(m "API открыт. Master-панель подключится снова, и доступ закроется уже для её нового IP." "API opened. The master panel will reconnect, and access will be locked to its new IP.")"
+ovpn_forward() {
+  warn "$(m "Маршрутизация затронет все интерфейсы сервера. Проверьте правила FORWARD и изоляцию остальных сетей. Для mesh включать её не нужно." "Forwarding affects all interfaces. Check FORWARD rules and isolation of other networks first. Mesh does not require forwarding.")"
+  confirm "$(m "Включить маршрутизацию IPv4 и сохранять её после перезагрузки?" "Enable IPv4 forwarding across reboots?")" || return
+  local cfg=/etc/sysctl.d/90-hidevp-ovpn.conf
+  if sysctl -w net.ipv4.ip_forward=1 && [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ] &&
+     printf '%s\n' 'net.ipv4.ip_forward=1' > "$cfg"; then
+    ok "$(m "Маршрутизация IPv4 включена" "IPv4 forwarding enabled")"
+  else
+    err "$(m "Проверьте sysctl и права на запись" "Check sysctl and write permissions")"
+  fi
 }
+
+ovpn_cleanup() {
+  [ -f "$NODE/ovpn.py" ] || return 0
+  [ -d /run/hidevp-ovpn ] || return 0
+  "$NODE/venv/bin/python" "$NODE/ovpn.py" || { err "OpenVPN cleanup failed"; return 1; }
+}
+
+api_unlock() {
+  local ip
+  ip=$(ask "$(m "Новый IPv4 master-панели:" "New master IPv4:")")
+  [ -n "$ip" ] || return
+  (cd "$NODE" && NODE_HOME="$NODE" "$NODE/venv/bin/python" -c 'import agent,sys,ipaddress; agent.update_api_lock(True,[str(ipaddress.IPv4Address(sys.argv[1]))])' "$ip") \
+    && ok "$(m "Правила проверены" "Rules verified")" || err "$(m "Проверьте адрес и файрвол" "Check IP and firewall")"
+}
+
 
 web_mode() {
   if [ -e /etc/nginx/sites-available/hidevp-panel.conf ] || [ -e /etc/nginx/conf.d/hidevp-panel.conf ]; then echo nginx
@@ -378,14 +398,14 @@ reissue_cert() {
 }
 
 drop_domain() {
-  confirm "$(m "Отключить домен и перейти на http://IP:порт? Ссылки пользователей изменятся." "Disable the domain and switch to http://IP:port? User links will change.")" || return
+  confirm "$(m "Отключить домен и перейти на доступ через SSH? Ссылки пользователей изменятся." "Disable the domain and switch to SSH access? User links will change.")" || return
   for f in /etc/nginx/sites-enabled/hidevp-panel.conf /etc/nginx/sites-available/hidevp-panel.conf /etc/nginx/conf.d/hidevp-panel.conf; do rm -f "$f"; done
   active nginx && nginx -t >/dev/null 2>&1 && systemctl reload nginx
   if [ -f /etc/caddy/hidevp-panel.caddy ]; then rm -f /etc/caddy/hidevp-panel.caddy; sed -i '/hidevp-panel.caddy/d' /etc/caddy/Caddyfile; active caddy && systemctl reload caddy; fi
   local p ip; ip=$(public_ip)
   while :; do p=$(shuf -i 20000-60000 -n 1); ss -ltnH "( sport = :$p )" | grep -q . || break; done
-  hidevp-panel init --port "$p" --listen 0.0.0.0 --public-url "http://$ip:$p" >/dev/null
-  command -v ufw >/dev/null && ufw status | grep -q "Status: active" && ufw allow "$p"/tcp >/dev/null
+  hidevp-panel init --port "$p" --listen 127.0.0.1 --public-url "http://127.0.0.1:$p" >/dev/null
+  echo "ssh -N -L $p:127.0.0.1:$p root@$ip"
   restart_master
   echo -e "$(m "Новый адрес админки:" "New admin URL:") ${C}$(mget url)${N}"
 }
@@ -406,7 +426,7 @@ menu_domain() {
     echo "1) $(m "Сменить домен / подключить домен" "Change domain / add a domain")"
     echo "2) $(m "Перевыпустить сертификат" "Reissue the certificate")"
     echo "3) $(m "Проверить автопродление (certbot --dry-run)" "Test auto-renewal (certbot --dry-run)")"
-    echo "4) $(m "Отключить домен (перейти на http://IP:порт)" "Disable the domain (switch to http://IP:port)")"
+    echo "4) $(m "Отключить домен (перейти на доступ через SSH)" "Disable the domain (switch to SSH access)")"
     echo "0) $(m "Назад" "Back")"
     case $(CHOICE) in
       1) echo "$(m "A-запись должна указывать на:" "The A record must point to:") $(public_ip)"
@@ -443,6 +463,7 @@ remove_master() {
 remove_node() {
   has_node || { warn "$(m "Work-панель не установлена" "Work panel is not installed")"; return; }
   systemctl disable --now hidevp-node >/dev/null 2>&1
+  ovpn_cleanup || return 1
   rm -f /etc/systemd/system/hidevp-node.service
   systemctl disable --now hidevp-caddy hidevp-mtproto >/dev/null 2>&1
   rm -rf /etc/systemd/system/hidevp-caddy.service /etc/systemd/system/hidevp-mtproto.service /usr/local/lib/hidevp /var/lib/hidevp-caddy
@@ -503,7 +524,7 @@ menu_reinstall() {
        ( cd "$src" && HV_LANG="$HV_LANG" DOMAIN="${dom:-none}" bash install-master.sh </dev/null ) ;;
     3) has_node || { warn "$(m "Work-панель не установлена" "Work panel is not installed")"; return; }
        confirm "$(m "У узла будет новый ключ — его нужно заново добавить в админке. Продолжить?" "The node gets a new key — add it again in the admin panel. Continue?")" || return
-       systemctl disable --now hidevp-node >/dev/null 2>&1; rm -rf "$NODE"
+       systemctl disable --now hidevp-node >/dev/null 2>&1; ovpn_cleanup || return 1; rm -rf "$NODE"
        ( cd "$(find_source)" && HV_LANG="$HV_LANG" bash install-node.sh ) ;;
   esac
 }
@@ -532,12 +553,12 @@ menu_admin() {
       3) confirm "$(m "Сгенерировать новые данные входа?" "Generate new credentials?")" && hidevp-panel reset-admin; pause ;;
       4) local np; np=$(ask "$(m "Новый путь (Enter — случайный):" "New path (Enter — random):")")
          hidevp-panel set-path "$np" && restart_master; pause ;;
-      5) if [ "$(mget listen)" = "127.0.0.1" ]; then
+      5) if [[ "$(mget public_url)" == https://* ]]; then
            warn "$(m "Панель работает через домен — порт менять не нужно." "The panel runs behind a domain — no need to change the port.")"
          else
            local np; np=$(ask "$(m "Новый порт (1024–65535):" "New port (1024–65535):")")
            if [[ "$np" =~ ^[0-9]+$ ]] && ! ss -ltnH "( sport = :$np )" | grep -q .; then
-             hidevp-panel set-port "$np" && { command -v ufw >/dev/null && ufw status | grep -q "Status: active" && ufw allow "$np"/tcp >/dev/null; restart_master; }
+             hidevp-panel set-port "$np" && { restart_master; hidevp-panel info; }
            else err "$(m "Порт занят или указан неверно" "Port is busy or invalid")"; fi
          fi; pause ;;
       6) local t

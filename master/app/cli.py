@@ -4,7 +4,7 @@ import string
 import sys
 
 from . import core
-from .db import ex, get_setting, init_db, q1, set_setting
+from .db import admin_source, ex, get_setting, init_db, q1, set_setting
 
 ALPH = string.ascii_letters + string.digits
 
@@ -48,12 +48,14 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("init")
     i.add_argument("--port", type=int, required=True)
-    i.add_argument("--listen", default="0.0.0.0")
+    i.add_argument("--listen", default="127.0.0.1", choices=["127.0.0.1"])
     i.add_argument("--public-url", required=True)
     i.add_argument("--lang", default="")
     sl = sub.add_parser("set-lang")
     sl.add_argument("lang", choices=["ru", "en"])
     sub.add_parser("info")
+    sub.add_parser("admin-access")
+    sub.add_parser("admin-allow").add_argument("networks", nargs="+")
     sub.add_parser("reset-admin")
     sp = sub.add_parser("set-port")
     sp.add_argument("port", type=int)
@@ -72,7 +74,16 @@ def main(argv=None):
     pu.add_argument("url")
     a = ap.parse_args(argv)
 
-    init_db()
+    try:
+        source = admin_source() if a.cmd != "admin-allow" else "local"
+    except ValueError as exc:
+        ap.error(str(exc))
+    init_db(source)
+    if a.cmd in ("init", "set-url"):
+        url = (a.public_url if a.cmd == "init" else a.url).rstrip("/")
+        port = a.port if a.cmd == "init" else get_setting("web_port")
+        if not url.startswith("https://") and url != f"http://127.0.0.1:{port}":
+            ap.error("HTTPS required for public URLs")
     if a.cmd == "init":
         set_setting("web_port", a.port)
         set_setting("listen_host", a.listen)
@@ -85,7 +96,26 @@ def main(argv=None):
             print(T("Панель уже инициализирована. Адрес: ", "Panel already initialized. URL: ") + panel_url())
             return
         print_creds(*new_admin())
-    elif a.cmd == "info":
+    elif a.cmd == "admin-allow":
+        import ipaddress
+        if a.networks in (["local"], ["public"]):
+            value = a.networks[0]
+        else:
+            try:
+                value = " ".join(str(ipaddress.ip_network(x)) for x in a.networks)
+            except ValueError as exc:
+                ap.error(str(exc))
+        set_setting("admin_allow", value)
+        print("Admin access: " + value)
+    elif a.cmd in ("info", "admin-access"):
+        print("Admin access: " + get_setting("admin_allow", "local"))
+        print(T("Изменить доверенные адреса через SSH: ", "Change trusted addresses over SSH: ")
+              + "hidevp-panel admin-allow IP [CIDR ...]")
+        if a.cmd == "admin-access":
+            return
+        if panel_url().startswith("http://127.0.0.1:"):
+            port = get_setting("web_port")
+            print(f"SSH: ssh -N -L {port}:127.0.0.1:{port} user@server")
         a1 = q1("SELECT username FROM admins")
         print(T("Панель управления: ", "Control panel: ") + panel_url())
         print(T("Логин: ", "Login: ") + (a1["username"] if a1 else "—"))
@@ -98,7 +128,7 @@ def main(argv=None):
         old = get_setting("web_port")
         set_setting("web_port", a.port)
         pub = get_setting("public_url")
-        if get_setting("listen_host", "0.0.0.0") != "127.0.0.1" and pub.endswith(":" + old):
+        if pub.startswith("http://127.0.0.1:") and pub.endswith(":" + old):
             set_setting("public_url", pub[: -len(old)] + str(a.port))
         print(T("Порт изменён. Адрес панели: ", "Port changed. Panel URL: ") + panel_url())
     elif a.cmd == "set-path":
@@ -149,7 +179,7 @@ def main(argv=None):
         a1 = q1("SELECT username FROM admins")
         for k, v in (("url", panel_url()), ("public_url", get_setting("public_url")),
                      ("login", a1["username"] if a1 else ""), ("port", get_setting("web_port")),
-                     ("listen", get_setting("listen_host", "0.0.0.0")), ("path", get_setting("web_path")),
+                     ("listen", get_setting("listen_host", "127.0.0.1")), ("path", get_setting("web_path")),
                      ("title", get_setting("panel_title")), ("lang", get_setting("lang", "ru"))):
             print(f"{k}={v}")
     elif a.cmd == "set-url":

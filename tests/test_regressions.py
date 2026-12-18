@@ -153,7 +153,8 @@ class BackupTest(DatabaseTest):
 
         for table in ("payments", "manual_payments", "ext_payments", "notice_msgs", "notices", "users"):
             db.ex(f"DELETE FROM {table}")
-        other = self.user(200)
+        # Simulate another installation with an overlapping local ID.
+        other = db.ex("INSERT INTO users(id,tg_id,uuid,token) VALUES (?,200,'uuid-200','token-200')", (uid,))
         self.assertEqual(other, uid)
         db.ex("INSERT INTO notices (text, created) VALUES ('Other notice', 124)")
         db.ex("INSERT INTO manual_payments (user_id, months, amount, created, status) "

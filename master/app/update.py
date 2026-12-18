@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -312,6 +313,40 @@ def target_check(target: str, current: str, rollback: bool):
         raise UpdateError("Это более старая версия — для отката подтвердите риски")
 
 
+def _install_script(tmp: Path, src: Path, lang: str) -> str:
+    base = APP_DIR.parents[1]
+    node = (base / "node" / "agent.py").exists()
+
+    def quote(path):
+        return shlex.quote(path.as_posix())
+
+    # A co-located work installer can replace src before the master has started.
+    return f"""
+exec > {quote(UPDATE_LOG)} 2>&1 || exit 1
+export HV_LANG={shlex.quote(lang)}
+previous={quote(tmp / 'previous')}
+store={quote(base / 'src')}
+rc=0
+cd {quote(src)} || rc=$?
+if [ "$rc" = 0 ] && [ -f "$store/install-master.sh" ]; then
+    cp -a "$store" "$previous" || rc=$?
+fi
+if [ "$rc" = 0 ] && {('true' if node else 'false')}; then
+    HV_PROGRESS=1 bash install-node.sh </dev/null || rc=$?
+fi
+if [ "$rc" = 0 ]; then
+    HV_PROGRESS=1 DOMAIN= bash install-master.sh </dev/null || rc=$?
+    if [ "$rc" != 0 ] && [ "$rc" != 78 ] && [ -f "$previous/install-master.sh" ]; then
+        echo __HV_RESTORE__
+        (cd "$previous" && DOMAIN= bash install-master.sh </dev/null) && echo __HV_RESTORED__
+    fi
+fi
+echo "__HV_DONE__ $rc"
+cd / && rm -rf -- {quote(tmp)}
+exit "$rc"
+"""
+
+
 def start_master_update(version: str | None = None, rollback: bool = False) -> dict:
     if STATE["updating"]:
         raise UpdateError("Обновление уже выполняется")
@@ -330,13 +365,7 @@ def start_master_update(version: str | None = None, rollback: bool = False) -> d
     tmp, src = _extract(pkg)
     lf = APP_DIR.parents[1] / "lang"
     lang = "en" if lf.exists() and lf.read_text().strip() == "en" else "ru"
-    node = (f"HV_PROGRESS=1 HV_LANG={lang} bash install-node.sh </dev/null >> {UPDATE_LOG} 2>&1; "
-            if (APP_DIR.parents[1] / "node" / "agent.py").exists() else "")
-    store = APP_DIR.parents[1] / "src"
-    script = (f"cd {src} && : > {UPDATE_LOG} && {node}HV_PROGRESS=1 HV_LANG={lang} DOMAIN= bash install-master.sh </dev/null >> {UPDATE_LOG} 2>&1; "
-              f"rc=$?; if [ $rc -ne 0 ] && [ -f {store}/install-master.sh ]; then echo __HV_RESTORE__ >> {UPDATE_LOG}; "
-              f"(cd {store} && HV_LANG={lang} DOMAIN= bash install-master.sh </dev/null >> {UPDATE_LOG} 2>&1) "
-              f"&& echo __HV_RESTORED__ >> {UPDATE_LOG}; fi; echo \"__HV_DONE__ $rc\" >> {UPDATE_LOG}; rm -rf {tmp}")
+    script = _install_script(tmp, src, lang)
     r = subprocess.run(["systemd-run", "--no-block", "--unit", f"hidevp-update-{int(time.time())}", "--collect",
                         "--property=Type=oneshot", "bash", "-c", script], capture_output=True, text=True)
     if r.returncode != 0:

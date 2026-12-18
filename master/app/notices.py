@@ -187,7 +187,7 @@ async def loop(bot):
     await asyncio.sleep(20)
     while True:
         try:
-            if bot.bot:
+            if bot.bot and bot.status()["enabled"]:
                 now = time.time()
                 for n in q("SELECT * FROM notices WHERE enabled=1 AND send_tg=1 AND sent_at=0 AND starts_at<=? "
                            "AND (ends_at=0 OR ends_at>?)", (now, now)):

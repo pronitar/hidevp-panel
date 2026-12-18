@@ -86,6 +86,31 @@ function setLang(l){
   fetch(location.pathname + "/lang", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({lang: l})}).catch(()=>{});
   render();
 }
+function ui(ru,en){return LANG==="en"?en:ru}
+function manualOrder(o){
+  if(!o)return "";
+  const status={new:ui("Ожидает перевода","Awaiting transfer"),claimed:ui("На проверке","Pending review"),confirmed:ui("Оплата подтверждена","Payment confirmed"),rejected:ui("Отклонена","Rejected"),review:ui("На сверке","Under review")};
+  return `<div class="card" id="manual_order" style="overflow-wrap:anywhere">
+    <h2>${ui("Перевод","Transfer")} #${esc(o.id)}</h2>
+    <div>${esc(t("mo")[o.months]||o.months)} · <b>${esc(o.price)}</b></div>
+    <div role="status">${esc(status[o.status]||o.status)}</div>
+    ${o.status==="new"?`<p style="white-space:pre-wrap">${esc(o.details)}</p>
+    <div>${ui("Комментарий к переводу","Transfer reference")} <b>${esc(o.code||o.id)}</b></div>
+    <button class="btn btn-p" id="manual_claim" onclick="updateOrder('claim')">${ui("Я оплатил","I’ve paid")}</button>
+    <button class="btn btn-s" id="manual_cancel" onclick="updateOrder('cancel')">${ui("Отменить заявку","Cancel request")}</button>`:""}
+    <div class="err" role="alert" id="manual_error"></div></div>`;
+}
+async function updateOrder(action){
+  if(action==="cancel"&&!confirm(ui("Отменить заявку на перевод?","Cancel this transfer request?")))return;
+  const buttons=document.querySelectorAll("#manual_order button");
+  buttons.forEach(b=>b.disabled=true);
+  try{
+    const r=await fetch(location.pathname+"/manual/"+D.manual_order.id+"/"+action,{method:"POST",headers:{"Content-Type":"application/json","X-Lang":LANG},body:"{}"});
+    const d=await r.json();
+    if(!r.ok)throw Error(d.error||"Error "+r.status);
+    D.manual_order=d.manual_order; render();
+  }catch(e){document.getElementById("manual_error").textContent=e.message;buttons.forEach(b=>b.disabled=false)}
+}
 function render(){
   const pct = D.limit ? Math.min(100, D.used / D.limit * 100) : 0;
   const A = APPS[APP];
@@ -105,12 +130,13 @@ function render(){
     ${D.device_mode === "ip" ? `<div class="row"><span>${t("devices")}</span><b>${D.devices}${D.device_limit ? " " + t("of") + " " + D.device_limit : ""}</b></div>` : ""}
   </div>
 
-  ${(D.plans||[]).length ? `<div class="card"><h2>${t("buy")}</h2>
+  ${manualOrder(D.manual_order)}
+  ${D.payment_mode!=="off"&&!["new","claimed","review"].includes(D.manual_order?.status)&&(D.plans||[]).length ? `<div class="card"><h2>${t("buy")}</h2>
     ${D.promo ? `<div class="muted">🎟 ${t("promo")} <b>${esc(D.promo.code)}</b>: −${D.promo.discount}%</div>` : ""}
     <div class="plans">${D.plans.map((p,i)=>`<button class="${i===PLAN?"on":""}" onclick="PLAN=${i};render()">${t("mo")[p.months]||p.months}</button>`).join("")}</div>
     ${(D.plans[PLAN]||D.plans[0]).options.map(o=>`<button class="btn btn-s pay" onclick="buy('${o.method}',${(D.plans[PLAN]||D.plans[0]).months},this)"><span>${t("m")[o.method]||esc(o.method)}</span><b>${o.discount?`<s>${esc(o.full)}</s>`:""}${esc(o.price)}</b></button>`).join("")}
-    <div class="err" id="payerr"></div><div class="muted">${t("pay_hint")}</div>
-    ${D.bot ? `<a class="btn btn-s" href="https://t.me/${esc(D.bot)}" target="_blank" rel="noopener">✈️ ${t("renew")}</a>` : ""}</div>` : ""}
+    <div class="err" id="payerr" role="status"></div><div class="muted">${D.plans[PLAN]?.options.some(x=>x.method==="manual")?ui("Перевод продлит подписку после подтверждения администратором.","Bank transfers extend your subscription after admin approval."):t("pay_hint")}</div>
+    ${D.telegram_enabled&&D.bot ? `<a class="btn btn-s" href="https://t.me/${esc(D.bot)}" target="_blank" rel="noopener">✈️ ${t("renew")}</a>` : ""}</div>` : ""}
 
   <div class="card">
     <h2>${t("traffic")}</h2>
@@ -136,7 +162,7 @@ function render(){
   ${(D.mtproxy||[]).length ? `<div class="card"><h2>${t("mtp")}</h2><div class="muted">${t("mtp_hint")}</div>
     ${D.mtproxy.map(m=>`<a class="btn btn-s" href="${esc(m.url)}" target="_blank" rel="noopener">${m.cc ? `<i class="fl" style="background-image:url('/assets/flags/${m.cc}.svg');vertical-align:-2px;margin-right:6px"></i>` : ""}${esc(m.name)} — ${t("mtp_add")}</a>`).join("")}</div>` : ""}
 
-  ${D.ref ? `<div class="card"><h2>${t("ref")}</h2><div class="muted">${t("ref_hint").replace("{d}", D.ref.days_bonus)}</div>
+  ${D.telegram_enabled&&D.payment_mode!=="off"&&D.ref ? `<div class="card"><h2>${t("ref")}</h2><div class="muted">${t("ref_hint").replace("{d}", D.ref.days_bonus)}</div>
     <div class="link">${esc(D.ref.link)}</div><button class="btn btn-s" onclick="copy(D.ref.link)">${t("ref_copy")}</button>
     <div class="muted" style="margin-top:8px">${t("ref_stat").replace("{i}", D.ref.invited).replace("{p}", D.ref.paid)}</div></div>` : ""}
 
@@ -165,8 +191,23 @@ async function buy(method, months, btn){
     const r = await fetch(location.pathname + "/pay", {method:"POST", headers:{"Content-Type":"application/json","X-Lang":LANG}, body: JSON.stringify({method, months})});
     const d = await r.json().catch(()=>({}));
     if (!r.ok) throw new Error(d.error || "Error " + r.status);
-    if (d.free) { err.textContent = t("free"); if (d.bot) location.href = d.bot; }
-    else if (d.url) { if (method === "manual") err.textContent = t("sent"); location.href = d.url; }
+    if(d.manual_order){D.manual_order=d.manual_order;render();document.getElementById("manual_order")?.scrollIntoView({block:"nearest"});}
+    else if (d.free) { err.textContent = D.telegram_enabled?t("free"):ui("Обратитесь к администратору.","Contact the administrator."); if (D.telegram_enabled&&d.bot) location.href = d.bot; }
+    else if (d.url) {
+      const url = new URL(d.url);
+      if(url.protocol!=="https:"||!url.hostname||url.username||url.password)throw Error(ui("Некорректная ссылка на оплату.","Invalid payment link."));
+      if(["yookassa","yoomoney","platega"].includes(method)){
+        const link=document.createElement("a");
+        link.href=url.href;
+        link.target="_blank";
+        link.rel="noopener noreferrer";
+        link.className="btn btn-p";
+        link.id="open_invoice";
+        link.textContent=ui("Открыть счёт в новой вкладке","Open invoice in a new tab");
+        err.replaceChildren(link);
+        link.click();
+      }else location.href=url.href;
+    }
   } catch(e) { err.textContent = e.message; }
   btn.disabled = false; btn.innerHTML = old;
 }

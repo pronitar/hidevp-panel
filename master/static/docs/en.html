@@ -1,15 +1,15 @@
 <section id="about"><h2>About the panel</h2>
-<p>HideVP Panel runs your own VPN service on Xray-core. One <b>master panel</b> manages everything: servers, VPN connections, users, the Telegram bot, payments and updates. Each VPN server runs a <b>work panel</b> (agent) that receives settings from the master and runs Xray.</p>
+<p>HideVP Panel runs your own VPN service on Xray-core and OpenVPN. One <b>master panel</b> manages everything: servers, VPN connections, users, the Telegram bot, payments and updates. Each VPN server runs a <b>work panel</b> (agent) that receives settings from the master and runs Xray.</p>
 <table><tr><th>Part</th><th>Where</th><th>What it does</th></tr>
 <tr><td>Master panel</td><td>One server (can be in Russia)</td><td>Admin panel, user site, subscriptions, Telegram bot, payments, backups</td></tr>
 <tr><td>Work panel</td><td>Every VPN server</td><td>Xray, connections, traffic and device accounting, server checks</td></tr>
 <tr><td><code>hidevp</code> console</td><td>Any server with the panel</td><td>Install, update, rollback, domain, logs, access recovery</td></tr></table>
-<p>A user gets one subscription link with all enabled connections. It works in Happ, INCY and other Xray clients. Disabling, renewing or limiting a user takes effect on all servers within about a minute, without restarting Xray.</p>
+<p>A user gets one subscription link with all enabled Xray connections. It works in Happ, INCY and other Xray clients. Disabling, renewing or limiting a user takes effect on all servers within about a minute, without restarting Xray.</p>
 <h3>Requirements</h3>
 <ul><li>A VPS with Ubuntu 22.04/24.04 or Debian 11/12 and root SSH access. 1 CPU and 1 GB RAM are enough.</li>
 <li>Servers need access to github.com for Xray-core and updates.</li>
 <li>A Telegram bot (created with @BotFather).</li>
-<li>Preferably a domain with an A record pointing to the master server. Without a domain the admin panel runs on <code>http://IP:port</code> without encryption.</li></ul>
+<li>Public subscriptions and user pages require a domain with HTTPS. Without a domain, use local access through SSH.</li></ul>
 </section>
 
 <section id="install"><h2>Installation</h2>
@@ -23,7 +23,7 @@
 <tr><td>Both on one server</td><td>One server for management and VPN. Port 443 is used by the panel site — use 8443 for VPN</td></tr></table>
 <h3>Master panel</h3>
 <ol><li>Choose "Install the master panel" in the menu.</li>
-<li><b>Domain.</b> Enter a domain whose A record already points to the server. With nginx running, the panel adds a separate site and a certbot certificate without touching other sites; without nginx, Caddy is installed. Press Enter to install without a domain on <code>http://IP:random_port</code>. You can add a domain later: <code>hidevp</code> → "Domain and certificate".</li>
+<li><b>Domain.</b> Enter a domain whose A record already points to the server. With nginx running, the panel adds a separate site and a certbot certificate without touching other sites; without nginx, Caddy is installed. Press Enter to skip the domain. Use the SSH port forwarding command printed by the installer. You can add a domain later in the hidevp menu. Upgrading from 1.7.4 without a domain binds HTTP to 127.0.0.1. Use SSH port forwarding. For HTTPS without an allowlist, upgrade over SSH. The installer uses ADMIN_IP or the SSH client address. If neither is available, unattended upgrades stop before replacing files. Existing access rules are preserved. Run hidevp-panel admin-access to check them. Use hidevp-panel admin-allow 192.0.2.10 with your own IP or hidevp-panel admin-allow local for local access only. Check access before ending your SSH session.</li>
 <li><b>Stub site.</b> The installer asks whether to enable it. Recommended: the home page shows an ordinary website and user sign-in moves to a secret address (see "Server camouflage").</li>
 <li>At the end you get the admin URL (with a random secret path), login and password — save them.</li></ol>
 <h3>Work panel</h3>
@@ -33,12 +33,12 @@
 <h3>Ports</h3>
 <table><tr><th>Server</th><th>Port</th><th>Purpose</th></tr>
 <tr><td>master</td><td>80, 443</td><td>With a domain: site, admin panel, subscriptions</td></tr>
-<tr><td>master</td><td>from install</td><td>Without a domain: site, admin panel, subscriptions</td></tr>
+<tr><td>master</td><td>127.0.0.1</td><td>local port, keep closed to the Internet</td></tr>
 <tr><td>node</td><td>from install</td><td>Work panel API, reachable only from the master IP</td></tr>
 <tr><td>node</td><td>VPN ports</td><td>TCP; Hysteria2 — UDP; Shadowsocks — TCP and UDP; "Own site" — also 80/TCP</td></tr></table>
 <p>Ports are opened in <code>ufw</code> automatically. If your hoster has an external firewall, open the ports there too.</p>
 <h3>hidevp console</h3>
-<p><code>hidevp</code> opens a menu: sign-in details, login and password, domain and certificate, node key, Xray (restart, reinstall, config test, "Open the work panel API"), logs, update, rollback, reinstall and removal, language.</p>
+<p><code>hidevp</code> opens a menu: sign-in details, login and password, domain and certificate, node key, Xray (restart, reinstall, config test, "Change the master IP for the work API"), logs, update, rollback, reinstall and removal, language.</p>
 <pre>hidevp-panel info               # admin URL and login
 hidevp-panel reset-admin        # new login and password
 hidevp-panel set-stub on|off    # stub site
@@ -52,8 +52,8 @@ journalctl -u xray -f           # Xray log</pre>
 <ol><li><b>Settings</b> — service name, public URL (with a domain: <code>https://domain</code>), support contact, default limits. Change the admin password.</li>
 <li><b>Servers → Connect server</b> — the <code>NODE-…</code> key of each node.</li>
 <li><b>VPN → Create</b> — server, protocol, transport, camouflage site. The port is filled in automatically.</li>
-<li><b>Telegram bot</b> — token, admin linking, a route via a foreign server if needed.</li>
-<li><b>Plans &amp; payments</b> — periods, prices, payment methods.</li>
+<li>Telegram is optional. Give users a private link when the bot is off. Phone sign-in requires the bot.</li>
+<li>On a new installation, Telegram and payments are off. Upgrades keep existing settings. Switching modes preserves payment history.</li>
 <li><b>Users → Create</b> — a test user; open their subscription link in Happ.</li>
 <li><b>Servers → Check</b> on every server — all items should be green.</li>
 <li><b>Backups</b> — enable automatic backups.</li></ol>
@@ -64,7 +64,7 @@ journalctl -u xray -f           # Xray log</pre>
 <ul><li><b>Check</b> — diagnostics: Xray running, ports listening and reachable, firewall, camouflage site, own site and its certificate, internet access through each connection, clock accuracy. Red items come with a hint.</li>
 <li><b>SOCKS5</b> — a login/password proxy for the administrator only: a <code>socks5://</code> link, an app import link and a Telegram proxy link. It is never added to user subscriptions. Traffic is not encrypted — use it for your own tasks.</li>
 <li><b>Edit</b> — name, address, country. <b>Delete</b> removes the server from the panel (the server itself is untouched).</li></ul>
-<p>The work panel management port is closed to everyone except the master panel's IP by default. If the master panel uses a domain, after its IP changes just update the A record: servers check the domain every 3 minutes and open the port for the new address by themselves (work panel 1.7.1). If the panel uses an IP, on each server run: <code>hidevp</code> → Xray → "Open the work panel API".</p>
+<p>When installing a separate node, provide the outbound IPv4 address of the master (MASTER_IP). Allow only the master to reach the management port at your hosting provider. Check API protection after pairing. If the address changes, update the provider rule and the master address in the node’s hidevp menu.</p>
 <p>If a server's own IP changes (including the server that runs the master panel), work panel 1.7.2 notices it within 5 minutes and reports it to the master panel. The panel checks that the server answers at the new address, updates it, pushes the settings and notifies administrators. Subscription links update when users refresh the subscription in the app. This needs a domain or an unchanged IP in the panel's public address.</p>
 </section>
 
@@ -87,6 +87,16 @@ journalctl -u xray -f           # Xray log</pre>
 <li><b>TLS fingerprint</b> — Chrome by default.</li>
 <li><b>Internet exit</b> — from this server or via a connection on another server (cascade).</li>
 <li><b>Regenerate keys</b> — new Reality keys and passwords; users need to refresh the subscription.</li></ul>
+</section>
+
+<section id="openvpn"><h2>OpenVPN for a group of devices</h2>
+<p>Upgrade the master and the selected work node to 2.0.1. Active OpenVPN networks restart once when upgrading from 2.0.0. On nodes with multiple IP addresses, the server replies from the address the client contacted. In OpenVPN, create a network, select a node, an unused UDP port from 1024 to 65535 and a dedicated private IPv4 /24 subnet. Avoid overlap with the node, office, clients and other tunnels. Select members explicitly. Telegram and payments are optional.</p>
+<ul><li>Company resources. Select private office networks reachable from the node and optionally a DNS server within them. For example, use 192.168.10.3 for 192.168.10.0/24. Internet access stays direct. The node needs an existing route to the office. Office hosts see the node’s outgoing address because of NAT.</li><li>Shared network. Members of one group reach each other by tunnel IP. Review the firewall on each device before sharing services.</li><li>Full tunnel. The node uses NAT for public IPv4 internet traffic and blocks private destinations and other clients. DNS defaults to 1.1.1.1. IPv6 is redirected for blocking at the node. Check actual DNS, IPv6 and local routes on each client against your policy.</li></ul>
+<p>Work requires systemd, OpenVPN with data-ciphers support, TUN, iptables and ip6tables. Check the UDP port with your provider. Office and full tunnel modes require IPv4 forwarding. After reviewing FORWARD rules, enable it via hidevp → Xray → 6 if needed. This host-wide setting persists across reboots and network deletion.</p>
+<p>Wait for node confirmation, then issue one .ovpn file per device. It contains a private key and can be downloaded only once. Deliver it securely and import it into an OpenVPN client. If lost, revoke it, wait for synchronization and issue a new one. The Xray subscription link remains separate.</p>
+<p>Certificate and access expiry are independent. Each network has up to 253 device addresses. Profile limits are counted separately from Xray connections. Xray usage counters exclude OpenVPN traffic. User suspension also affects OpenVPN after synchronization.</p>
+<p>A change to the authorized profile list restarts that network and can interrupt sessions. Wait for work to confirm revocation. After 10 minutes without successful synchronization, or on firewall recovery failure, work stops managed OpenVPN networks on that node.</p>
+<p>The master database and full backups contain private network keys. Restrict access and encrypt backups at rest. Before restoring, disable the networks and wait for confirmation. Use a full replacement. Restored networks are disabled and their profiles revoked. Enable the required networks and issue new profiles. Remove disabled networks before downgrading to a version without OpenVPN.</p>
 </section>
 
 <section id="camo"><h2>Camouflage against blocking</h2>
@@ -147,8 +157,9 @@ journalctl -u xray -f           # Xray log</pre>
 </section>
 
 <section id="pay"><h2>Plans and payments</h2>
+<p>On a new installation, Telegram and payments are off. Upgrades keep existing settings. Switching modes preserves payment history.</p><ul><li>Off. Set an expiry date or grant unlimited access in the user card. Extending access alone creates no payment.</li><li>Manual. Record the amount received and the number of days in the user card. Add bank details to let customers report transfers from their personal page. Verify the transfer with your bank and approve the request once. Do not enter the same transfer again in the user card.</li><li>Automatic. YooKassa, YooMoney and Platega work without the bot. Telegram Stars, Telegram card payments and CryptoBot require the bot. Reconcile outstanding invoices before disabling an integration and retain provider access.</li></ul>
 <ul><li><b>Plans</b> — periods from 1 to 24 months, each with prices in Stars and in a currency (₽, $, €, ₸, ₴, Br).</li>
-<li><b>Telegram Stars</b> — work right away, no setup.</li>
+<li>For Stars, enable automatic payments, connect the bot and set Stars prices.</li>
 <li><b>Card (Telegram provider)</b> — connect a payment provider in @BotFather → Payments and paste the "Provider token".</li>
 <li><b>CryptoBot</b> — in @CryptoBot: Crypto Pay → Create app → copy the token. Payments are checked every 20 seconds.</li>
 <li><b>YooKassa</b> — cards, SBP and SberPay on the YooKassa page. Requires a YooKassa contract; the shopId and secret key are in your account: Integration → API keys. Receipts under 54-FZ can be sent to the user's linked phone or to the e-mail from the settings. Payment is checked every 20 seconds.</li>
@@ -156,7 +167,7 @@ journalctl -u xray -f           # Xray log</pre>
 <li><b>YooMoney</b> — a transfer to your wallet, no business registration or contract. Enter the wallet number, then on yoomoney.ru/transfer/myservices/http-notification paste the notification URL from the admin panel and copy the secret to the panel. The subscription renews as soon as the transfer notification arrives. The panel needs a public address.</li>
 <li>YooKassa, Platega and YooMoney accept rubles only — choose RUB.</li>
 <li><b>Transfers</b> — enter card or SBP details. The user gets a unique code for the payment comment and taps "I have paid"; you check the incoming payment and confirm in the bot or the admin panel.</li>
-<li><b>Paying on the site</b> — the user page offers the same plans and methods.</li></ul>
+<li>The personal page only offers available payment methods.</li></ul>
 <p>The price, currency and promo code are checked before payment; a repeated payment is not counted twice. Each payment extends the subscription by the chosen period and lifts a suspension.</p>
 <h3>Promo codes</h3>
 <p>Discount 1–100 %, plans, validity, usage limit, single or multiple use, new users only. A 100 % code activates the subscription without payment.</p>
@@ -250,7 +261,7 @@ journalctl -u xray -f           # Xray log</pre>
 <table><tr><th>Problem</th><th>What to do</th></tr>
 <tr><td>Admin panel doesn't open (502)</td><td><code>journalctl -u hidevp-panel -n 30 --no-pager</code>; <code>hidevp</code> → Reinstall keeping data</td></tr>
 <tr><td>Forgot the password</td><td><code>hidevp-panel reset-admin</code> on the master</td></tr>
-<tr><td>Server "offline"</td><td>Is the agent running: <code>systemctl status hidevp-node</code>; if the master IP changed — "Open the work panel API"</td></tr>
+<tr><td>Server "offline"</td><td>Is the agent running: <code>systemctl status hidevp-node</code>; if the master IP changed — "Change the master IP for the work API"</td></tr>
 <tr><td>Connected but no internet</td><td>"Check" → "Internet access"; server clock; camouflage site</td></tr>
 <tr><td>All servers drop for 5–15 minutes</td><td>IP blocking by the carrier: cascade, XHTTP, a new IP. Test from another network</td></tr>
 <tr><td>Hysteria2 doesn't connect</td><td>Is UDP open at the hoster? Try with and without Salamander</td></tr>

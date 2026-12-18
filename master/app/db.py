@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import os
 import sqlite3
@@ -28,7 +29,7 @@ CREATE TABLE IF NOT EXISTS vpns (
     service_name TEXT DEFAULT '', enabled INTEGER DEFAULT 1, sort INTEGER DEFAULT 0,
     created REAL);
 CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY, tg_id INTEGER UNIQUE, tg_username TEXT DEFAULT '',
+    id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER UNIQUE, tg_username TEXT DEFAULT '',
     name TEXT DEFAULT '', uuid TEXT, token TEXT UNIQUE, created REAL,
     expires_at REAL DEFAULT 0, traffic_limit INTEGER DEFAULT 0,
     used_up INTEGER DEFAULT 0, used_down INTEGER DEFAULT 0,
@@ -36,6 +37,28 @@ CREATE TABLE IF NOT EXISTS users (
     enabled INTEGER DEFAULT 1, online_ips TEXT DEFAULT '[]', online_at REAL DEFAULT 0,
     suspended_until REAL DEFAULT 0, note TEXT DEFAULT '',
     notified_3d INTEGER DEFAULT 0, notified_exp INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS openvpn_networks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
+    name TEXT NOT NULL UNIQUE, mode TEXT NOT NULL, subnet TEXT NOT NULL UNIQUE,
+    port INTEGER NOT NULL, routes TEXT NOT NULL, dns TEXT NOT NULL, enabled INTEGER NOT NULL,
+    ca TEXT NOT NULL, ca_key TEXT NOT NULL, cert TEXT NOT NULL, key TEXT NOT NULL, tls_crypt TEXT NOT NULL,
+    synced_hash TEXT DEFAULT '', synced_at REAL DEFAULT 0, error TEXT DEFAULT '',
+    sessions_known INTEGER DEFAULT 0, online TEXT DEFAULT '[]', UNIQUE(node_id,port));
+CREATE TABLE IF NOT EXISTS openvpn_members (
+    network_id INTEGER REFERENCES openvpn_networks(id) ON DELETE CASCADE,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY(network_id,user_id));
+CREATE TABLE IF NOT EXISTS openvpn_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, network_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    device TEXT NOT NULL, cn TEXT NOT NULL UNIQUE, ip TEXT NOT NULL, serial TEXT NOT NULL,
+    fingerprint TEXT NOT NULL UNIQUE, created REAL NOT NULL, expires INTEGER NOT NULL,
+    delivered INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0,
+    FOREIGN KEY(network_id,user_id) REFERENCES openvpn_members(network_id,user_id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS openvpn_owner ON openvpn_profiles(user_id,network_id);
+CREATE TABLE IF NOT EXISTS archived_users (
+    id INTEGER PRIMARY KEY, uuid TEXT, tg_id INTEGER, deleted REAL);
+CREATE TABLE IF NOT EXISTS payment_reviews (
+    id INTEGER PRIMARY KEY, user_id INTEGER, charge TEXT UNIQUE, amount INTEGER,
+    currency TEXT, method TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS payments (
     id INTEGER PRIMARY KEY, user_id INTEGER, tg_charge_id TEXT, months INTEGER,
     amount INTEGER, created REAL);
@@ -79,6 +102,7 @@ CREATE TABLE IF NOT EXISTS scanners (
 DEFAULT_SETTINGS = {
     "panel_title": "VPN",
     "public_url": "",
+    "bot_enabled": "0",
     "bot_token": "",
     "admin_tg_ids": "",
     "prices": json.dumps({"1": 200, "3": 600, "6": 1200, "12": 2400}),
@@ -187,6 +211,9 @@ def transaction():
 
 
 MIGRATIONS = [
+    ("payments", "days", "ALTER TABLE payments ADD COLUMN days INTEGER DEFAULT 0"),
+    ("payments", "recorded_by", "ALTER TABLE payments ADD COLUMN recorded_by TEXT DEFAULT ''"),
+    ("manual_payments", "details", "ALTER TABLE manual_payments ADD COLUMN details TEXT DEFAULT NULL"),
     ("crypto_invoices", "polled_at", "ALTER TABLE crypto_invoices ADD COLUMN polled_at REAL DEFAULT 0"),
     ("ext_payments", "polled_at", "ALTER TABLE ext_payments ADD COLUMN polled_at REAL DEFAULT 0"),
     ("users", "phone", "ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''"),
@@ -237,14 +264,106 @@ MIGRATIONS = [
 ]
 
 
-def init_db():
+def reserve_user_ids(db, floor=0):
+    # Old databases can have references to deleted users above MAX(users.id).
+    for table, field in (("users", "ref_by"), ("archived_users", "id"),
+                         *((t, "user_id") for t in ("payments", "crypto_invoices", "manual_payments",
+                                                   "ext_payments", "promo_uses", "promos", "payment_reviews"))):
+        value = db.execute(f"SELECT max({field}) FROM {table}").fetchone()[0]
+        if isinstance(value, int):
+            floor = max(floor, value)
+    if not db.execute("UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name='users'", (floor,)).rowcount:
+        db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('users',?)", (floor,))
+
+
+def migrate_users(db, floor=0):
+    # Rebuild from trusted schema, never execute a CREATE statement from an uploaded backup.
+    foreign_keys = db.execute("PRAGMA foreign_keys").fetchone()[0]
+    db.execute("PRAGMA foreign_keys=OFF")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        with db:
+            sql = db.execute("SELECT sql FROM sqlite_master WHERE name='users' AND type='table'").fetchone()[0]
+            if "AUTOINCREMENT" not in sql.upper():
+                schema = SCHEMA.split("CREATE TABLE IF NOT EXISTS users ", 1)[1].split(";", 1)[0]
+                db.execute("CREATE TABLE users_new " + schema)
+                for table, _, statement in MIGRATIONS:
+                    if table == "users":
+                        db.execute(statement.replace("ALTER TABLE users ", "ALTER TABLE users_new "))
+                columns = [r[1] for r in db.execute("PRAGMA table_info(users_new)")]
+                if set(columns) != {r[1] for r in db.execute("PRAGMA table_info(users)")}:
+                    raise sqlite3.DatabaseError("Unexpected users schema")
+                names = ", ".join(columns)
+                db.execute(f"INSERT INTO users_new ({names}) SELECT {names} FROM users")
+                db.execute("DROP TABLE users")
+                db.execute("ALTER TABLE users_new RENAME TO users")
+            db.execute("CREATE INDEX IF NOT EXISTS users_phone ON users(phone)")
+            db.execute("CREATE INDEX IF NOT EXISTS users_ref ON users(ref_by)")
+            reserve_user_ids(db, floor)
+            if db.execute("PRAGMA foreign_key_check(devices)").fetchone():
+                raise sqlite3.IntegrityError("Invalid user reference in devices")
+    finally:
+        db.execute(f"PRAGMA foreign_keys={foreign_keys}")
+
+
+def init_service_modes(db, fresh=False):
+    # Old installations started Telegram whenever a token was present.
+    db.execute("""INSERT OR IGNORE INTO settings(key,value)
+                  SELECT 'bot_enabled', CASE WHEN EXISTS(
+                      SELECT 1 FROM settings WHERE key='bot_token' AND trim(value)<>''
+                  ) THEN '1' ELSE '0' END""")
+    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('pay_methods',?)",
+               (json.dumps({"mode": "off"}) if fresh else "",))
+
+
+def telegram_enabled():
+    return get_setting("bot_enabled", "0") == "1"
+
+
+def admin_source():
+    explicit = os.environ.get("ADMIN_IP", "")
+    ssh = os.environ.get("SSH_CONNECTION", "").split()
+    raw = explicit or (ssh[0] if ssh else "")
+    if raw:
+        try:
+            ip = ipaddress.ip_address(raw)
+            if not (ip.is_unspecified or ip.is_multicast or "%" in raw):
+                return str(ipaddress.ip_network(ip))
+        except ValueError:
+            pass
+        if explicit:
+            raise ValueError("Invalid ADMIN_IP: expected a single IPv4 or IPv6 address")
+    return "local"
+
+
+def admin_install_ready(interactive):
+    """Check the old database before replacing master files or restarting services."""
+    source = admin_source()
+    if interactive or source != "local" or not DB_PATH.exists():
+        return True
+    db = sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():
+            return True
+        settings = dict(db.execute("SELECT key,value FROM settings WHERE key IN ('public_url','admin_allow')"))
+        return bool((settings.get("admin_allow") or "").strip()) or not (
+            settings.get("public_url") or "").lower().startswith("https://")
+    finally:
+        db.close()
+
+
+def init_db(admin_default="local"):
+    fresh = not q1("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'")
     conn().executescript(SCHEMA)
+    conn().execute("""INSERT INTO settings(key,value) VALUES('admin_allow',?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    WHERE trim(coalesce(settings.value,''), char(9,10,13,32))=''""", (admin_default,))
+    init_service_modes(conn(), fresh)
     for table, col, sql in MIGRATIONS:
         cols = {r["name"] for r in q(f"PRAGMA table_info({table})")}
         if col not in cols:
             conn().execute(sql)
-    conn().execute("CREATE INDEX IF NOT EXISTS users_phone ON users(phone)")
-    conn().execute("CREATE INDEX IF NOT EXISTS users_ref ON users(ref_by)")
+    migrate_users(conn())
     for k, v in DEFAULT_SETTINGS.items():
         conn().execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
 

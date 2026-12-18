@@ -6,12 +6,14 @@ import contextlib
 import hashlib
 import hmac
 import json
+import ipaddress
 import os
 import re
 import secrets
 import socket
 import ssl
 import subprocess
+import tempfile
 import threading
 import uuid as uuidlib
 import time
@@ -22,7 +24,12 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
-VERSION = "1.7.2"
+if __package__:
+    from . import ovpn
+else:
+    import ovpn
+
+VERSION = "2.0.1"
 
 BASE = Path(os.environ.get("NODE_HOME", "/opt/hidevp-panel/node"))
 DATA = BASE / "data"
@@ -612,6 +619,44 @@ def ensure_steal(domains: list[str]):
             raise ValueError("Не запустился сайт для self-steal (Caddy): " + log[-400:])
 
 
+def xray_config_gid() -> int:
+    import grp
+    import pwd
+
+    def prop(name):
+        result = run(["systemctl", "show", "-p", name, "--value", XRAY_SERVICE])
+        result.check_returncode()
+        return result.stdout.strip()
+
+    group = prop("Group")
+    if group:
+        return int(group) if group.isdecimal() else grp.getgrnam(group).gr_gid
+    user = prop("User") or "root"
+    return (pwd.getpwuid(int(user)) if user.isdecimal() else pwd.getpwnam(user)).pw_gid
+
+
+def write_xray_config(text: str, *, validate: bool):
+    gid = xray_config_gid()
+    directory = XRAY_CONFIG.parent
+    if not directory.exists():
+        directory.mkdir(mode=0o700, parents=True)
+        os.chown(directory, 0, gid)
+        os.chmod(directory, 0o750)
+    with tempfile.NamedTemporaryFile(dir=directory, suffix=".json", delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        if validate:
+            test = run([XRAY_BIN, "run", "-test", "-c", str(tmp)])
+            if test.returncode != 0:
+                raise ValueError("Xray отклонил конфигурацию: " + (test.stdout + test.stderr)[-1500:])
+        os.chown(tmp, 0, gid)
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, XRAY_CONFIG)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def apply_state(state: dict) -> dict:
     force = bool(state.pop("force", False))
     cfg = build_config(state)
@@ -631,20 +676,14 @@ def apply_state(state: dict) -> dict:
         try:
             collect_stats()
             hot_apply(prev, state, cfg)
-            XRAY_CONFIG.write_text(text)
+            write_xray_config(text, validate=False)
             HASH_FILE.write_text(digest)
             return {"changed": True, "restarted": False}
         except Exception as e:
             print("hot apply failed, restarting xray:", e, flush=True)
     collect_stats()
     ensure_steal(steal_domains(state))
-    XRAY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    tmp = XRAY_CONFIG.with_name("config.new.json")
-    tmp.write_text(text)
-    test = run([XRAY_BIN, "run", "-test", "-c", str(tmp)])
-    if test.returncode != 0:
-        raise ValueError("Xray отклонил конфигурацию: " + (test.stdout + test.stderr)[-1500:])
-    os.replace(tmp, XRAY_CONFIG)
+    write_xray_config(text, validate=True)
     HASH_FILE.write_text(digest)
     STRUCT_FILE.write_text(struct)
     ensure_log_perms()
@@ -1001,7 +1040,7 @@ NGINX_404 = ("<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n"
              "<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n")
 LOCK_FILE = DATA / "api_lock.json"
 LOCK_CHAIN = "HIDEVP-API"
-SEEN_MASTER: list[str] = []
+LOCK_MUTEX = threading.RLock()
 
 
 def not_found() -> HTMLResponse:
@@ -1015,43 +1054,55 @@ async def not_found_handler(request, exc):
 def lock_conf() -> dict:
     try:
         return json.loads(LOCK_FILE.read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {"on": False, "allow": []}
 
 
-def remember_master(ip: str):
-    if not ip or ip in SEEN_MASTER[-1:]:
-        return
-    if ip in SEEN_MASTER:
-        SEEN_MASTER.remove(ip)
-    SEEN_MASTER.append(ip)
-    del SEEN_MASTER[:-6]
-
-
-def _ipt(v6: bool, *args) -> subprocess.CompletedProcess:
-    return run(["ip6tables" if v6 else "iptables", "-w", *args], timeout=20)
+def _rules(v6):
+    cmd = "ip6tables" if v6 else "iptables"
+    result = run([cmd, "-w", "5", "-S"], timeout=8)
+    if result.returncode:
+        raise RuntimeError(f"{cmd} -S failed ({result.returncode})")
+    return result.stdout.splitlines()
 
 
 def apply_api_lock(on: bool, allow: list[str]):
-    port = str(node_conf().get("port") or "")
-    if not port:
-        return
+    port = int(node_conf()["port"])
+    if not 1 <= port <= 65535:
+        raise ValueError("invalid API port")
+    jump = f"-A INPUT -p tcp -m tcp --dport {port} -j {LOCK_CHAIN}"
     for v6 in (False, True):
-        jump = ["-p", "tcp", "--dport", port, "-j", LOCK_CHAIN]
-        if not on:
-            while _ipt(v6, "-C", "INPUT", *jump).returncode == 0:
-                _ipt(v6, "-D", "INPUT", *jump)
-            _ipt(v6, "-F", LOCK_CHAIN)
-            _ipt(v6, "-X", LOCK_CHAIN)
+        # Replace just our chain and its jump in one filter-table transaction.
+        cmd = "ip6tables-restore" if v6 else "iptables-restore"
+        addresses = ["::1/128" if v6 else "127.0.0.0/8"]
+        addresses += [ipaddress.ip_interface(a).with_prefixlen for a in allow if (":" in a) == v6]
+        expected = [f"-A {LOCK_CHAIN} -s {a} -j ACCEPT" for a in dict.fromkeys(addresses)]
+        expected.append(f"-A {LOCK_CHAIN} -j DROP")
+
+        def matches(lines):
+            inputs = [r for r in lines if r.startswith("-A INPUT ")]
+            chain = [r for r in lines if r.startswith(f"-A {LOCK_CHAIN} ")]
+            if not on:
+                return jump not in inputs
+            # Some iptables implementations omit the /32 or /128 host prefix.
+            return (inputs[:1] == [jump] and inputs.count(jump) == 1
+                    and [ovpn.normalized(r) for r in chain] == [ovpn.normalized(r) for r in expected])
+
+        rules = _rules(v6)
+        if matches(rules):
             continue
-        ips = [a for a in allow if (":" in a) == v6]
-        _ipt(v6, "-N", LOCK_CHAIN)
-        _ipt(v6, "-F", LOCK_CHAIN)
-        for a in (["::1"] if v6 else ["127.0.0.0/8"]) + ips:
-            _ipt(v6, "-A", LOCK_CHAIN, "-s", a, "-j", "RETURN")
-        _ipt(v6, "-A", LOCK_CHAIN, "-j", "DROP")
-        if _ipt(v6, "-C", "INPUT", *jump).returncode != 0:
-            _ipt(v6, "-I", "INPUT", "1", *jump)
+        batch = ["*filter"]
+        if on:
+            batch.append(f":{LOCK_CHAIN} - [0:0]")
+        batch.extend([jump.replace("-A INPUT", "-D INPUT")] * rules.count(jump))
+        if on:
+            batch.extend(expected)
+            batch.append(jump.replace("-A INPUT", "-I INPUT 1"))
+        batch.append("COMMIT")
+        result = subprocess.run([cmd, "--noflush", "-w", "5"], timeout=10,
+                                input="\n".join(batch) + "\n", text=True, capture_output=True)
+        if result.returncode or not matches(_rules(v6)):
+            raise RuntimeError(f"{cmd}: API rules not verified ({result.returncode})")
 
 
 HOST_NAME_RE = re.compile(r"(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]{0,61}[A-Za-z0-9]")
@@ -1066,36 +1117,54 @@ def resolve_host(host: str) -> list[str]:
         return []
 
 
-def update_api_lock(on: bool, extra: list[str], host: str | None = None):
-    import shutil
-    if not shutil.which("iptables") or not node_conf().get("port"):
-        return
-    if host is None:
-        host = lock_conf().get("host", "")
-    allow = []
-    for a in list(extra) + SEEN_MASTER[::-1] + lock_conf().get("allow", []):
-        a = (a or "").strip()
-        if a and a not in allow and re.fullmatch(r"[0-9a-fA-F:.]+", a):
-            allow.append(a)
-    allow = allow[:8]
-    cur = lock_conf()
-    if cur.get("on") == on and cur.get("allow") == allow and cur.get("applied"):
-        if cur.get("host", "") != host:
-            LOCK_FILE.write_text(json.dumps({**cur, "host": host}))
-        return
-    apply_api_lock(on, allow)
-    LOCK_FILE.write_text(json.dumps({"on": on, "allow": allow, "applied": True, "host": host}))
+def update_api_lock(on: bool, extra: list[str], host: str = "", peer: str = ""):
+    with LOCK_MUTEX:
+        allow = []
+        if on:
+            for value in extra:
+                address = ipaddress.ip_address(value)
+                if address.is_unspecified or address.is_multicast or "%" in value:
+                    raise ValueError("invalid master IP")
+                if str(address) not in allow:
+                    allow.append(str(address))
+            if not allow:
+                raise ValueError("missing master IP")
+        state = {"on": on, "allow": allow[:32], "host": host, "peer": peer}
+
+        def write(applied):
+            tmp = LOCK_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({**state, "applied": applied}))
+            tmp.replace(LOCK_FILE)
+
+        try:
+            apply_api_lock(on, state["allow"])
+        except Exception:
+            # Keep the last reachable configuration for recovery after reboot.
+            state = lock_conf() if LOCK_FILE.exists() else state
+            write(False)
+            raise
+        try:
+            previous = lock_conf()
+        except ValueError:
+            previous = {}
+        if previous != {**state, "applied": True}:
+            write(True)
 
 
 def follow_master():
     lc = lock_conf()
-    if not lc.get("on") or not lc.get("host"):
+    if not lc.get("on"):
         return
-    ips = resolve_host(lc["host"])
-    new = [a for a in ips if a not in lc.get("allow", [])]
-    if new:
-        print("master address changed:", lc["host"], "->", ", ".join(new), flush=True)
-        update_api_lock(True, new + ips, lc["host"])
+    host = lc.get("host", "")
+    ips = resolve_host(host)
+    with LOCK_MUTEX:
+        if lc != lock_conf():
+            return
+        peer = lc.get("peer", "")
+        allow = lc["allow"]
+        if ips and "peer" in lc:
+            allow = ([peer] if peer else []) + ips
+        update_api_lock(True, allow, host, peer)
 
 
 MASTER_FILE = DATA / "master.json"
@@ -1149,7 +1218,7 @@ def announce_ip():
         url = str(json.loads(MASTER_FILE.read_text()).get("url") or "")
     except (OSError, ValueError):
         return
-    if not re.fullmatch(r"https?://[^\s/]+", url):
+    if not re.fullmatch(r"https://[^\s/]+", url):
         return
     new = my_public_ip(host)
     if not new or new == host:
@@ -1190,12 +1259,16 @@ async def lock_watcher():
 
 def guard(handler):
     async def wrapper(request: Request):
+        lc = lock_conf()
+        if lc.get("on"):
+            peer = request.client.host if request.client else ""
+            if peer not in lc["allow"] and peer not in ("127.0.0.1", "::1"):
+                return not_found()
         if not authorized(request):
             await asyncio.sleep(1)
             if "x-api-key" not in request.headers:
                 return not_found()
             return JSONResponse({"error": "unauthorized"}, status_code=401)
-        remember_master(request.client.host if request.client else "")
         try:
             return await handler(request)
         except ValueError as e:
@@ -1216,7 +1289,9 @@ async def info(request):
 @guard
 async def put_state(request):
     state = await request.json()
-    lock = bool(state.pop("api_lock", False))
+    lock = state.pop("api_lock", True)
+    if not isinstance(lock, bool):
+        raise ValueError("invalid api_lock")
     ips = [request.client.host] if request.client else []
     ips += [a for a in state.pop("panel_ips", []) or [] if isinstance(a, str)]
     host = str(state.pop("panel_host", "") or "")
@@ -1226,16 +1301,28 @@ async def put_state(request):
             if not MASTER_FILE.exists() or json.loads(MASTER_FILE.read_text() or "{}").get("url") != purl:
                 MASTER_FILE.write_text(json.dumps({"url": purl}))
     mt = state.pop("mtproto", None)
+    # Do not let Xray failures delay revocation or persist OpenVPN private keys in state.json.
+    networks = state.pop("openvpn", [])
+    busy = {node_conf().get("port"), API_PORT}
+    busy.update(i.get("port") for i in state.get("inbounds", []))
+    busy.update(obj.get("port") for obj in (mt, state.get("socks")) if isinstance(obj, dict))
+    report = await asyncio.to_thread(ovpn.sync, networks, busy)
     res = await asyncio.to_thread(apply_state, state)
+    res["openvpn"] = report
     try:
         await asyncio.to_thread(ensure_mtproto, mt)
     except Exception as e:
         print("mtproto failed:", e, flush=True)
         res = {**res, "mtproto_error": str(e)[:500]}
     try:
-        await asyncio.to_thread(update_api_lock, lock, ips, host if HOST_NAME_RE.fullmatch(host) else "")
+        # Keep a separate NAT source only if it is not part of the rotating DNS set.
+        peer = request.client.host if request.client else ""
+        await asyncio.to_thread(update_api_lock, lock, ips, host if HOST_NAME_RE.fullmatch(host) else "",
+                                peer if peer not in ips[1:] else "")
+        res["api_lock_verified"] = lock
     except Exception as e:
         print("api lock failed:", e, flush=True)
+        res["api_lock_error"] = True
     return JSONResponse(res)
 
 
@@ -1407,6 +1494,15 @@ async def log_watcher():
         await asyncio.sleep(15)
 
 
+async def ovpn_watch():
+    while True:
+        await asyncio.sleep(3)
+        try:
+            await asyncio.to_thread(ovpn.tick)
+        except Exception as exc:
+            print("OpenVPN check failed", type(exc).__name__, flush=True)
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app):
     DATA.mkdir(parents=True, exist_ok=True)
@@ -1419,18 +1515,27 @@ async def lifespan(app):
     if not xray_running() and XRAY_CONFIG.exists():
         await asyncio.to_thread(run, ["systemctl", "restart", XRAY_SERVICE])
     lc = lock_conf()
+    if not isinstance(lc.get("on"), bool) or not LOCK_FILE.exists():
+        raise RuntimeError("Missing or invalid API rules. Set MASTER_IP and run install-node.sh.")
     if lc.get("on"):
-        with contextlib.suppress(Exception):
-            await asyncio.to_thread(apply_api_lock, True, lc.get("allow", []))
+        await asyncio.to_thread(update_api_lock, True, lc["allow"], lc.get("host", ""), lc.get("peer", lc["allow"][0]))
+    report = await asyncio.to_thread(ovpn.sync, [])
+    if not report["ok"]:
+        print("OpenVPN cleanup:", report["error"], flush=True)
+    watch = asyncio.create_task(ovpn_watch())
     task = asyncio.create_task(log_watcher())
     lw = asyncio.create_task(lock_watcher())
     iw = asyncio.create_task(ip_watcher())
     with contextlib.suppress(Exception):
         await asyncio.to_thread(follow_master)
-    yield
-    task.cancel()
-    lw.cancel()
-    iw.cancel()
+    try:
+        yield
+    finally:
+        task.cancel()
+        lw.cancel()
+        iw.cancel()
+        watch.cancel()
+        await asyncio.to_thread(ovpn.sync, [])
 
 
 app = Starlette(routes=[

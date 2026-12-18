@@ -41,7 +41,11 @@ input.code{text-align:center;font-size:26px;letter-spacing:.4em;font-family:ui-m
 <div class="box">
   <div class="brand"><div class="logo"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg></div><h1 id="title"></h1><p data-i="cab"></p></div>
 
-  <form class="card" id="step1">
+  <div class="card hide" id="direct">
+    <h2 data-i="link"></h2>
+    <p class="muted" data-i="linkHelp"></p>
+  </div>
+  <form class="card hide" id="step1">
     <h2 data-i="h1"></h2>
     <div class="muted" data-i="hint1"></div>
     <label for="phone" data-i="phone"></label>
@@ -77,18 +81,18 @@ input.code{text-align:center;font-size:26px;letter-spacing:.4em;font-family:ui-m
 const D = __DATA__;
 const $ = s => document.getElementById(s);
 const I = {
-  ru: {cab:"Личный кабинет", h1:"Вход по номеру телефона", hint1:"Код подтверждения придёт в наш Telegram-бот.", phone:"Номер телефона",
+  ru: {link:"Вход по личной ссылке", linkHelp:"Откройте ссылку, которую выдал администратор. Если ссылки нет, запросите её у администратора.", cab:"Личный кабинет", h1:"Вход по номеру телефона", hint1:"Код подтверждения придёт в наш Telegram-бот.", phone:"Номер телефона",
        get:"Получить код", h2:"Введите код", sent:"Если номер привязан к подписке, код придёт в Telegram на аккаунт с номером", nocode:"Код не пришёл? Номер должен быть отправлен боту.", openbot:"Открыть бота", code:"Код из Telegram", login:"Войти",
        resend:"Отправить ещё раз", change:"Изменить номер", h3:"Подписка не найдена", num:"Номер", notlinked:"не привязан ни к одной подписке.",
-       offer:"Оформите подписку в нашем Telegram-боте — это займёт минуту. Оплата звёздами Telegram.",
+       offer:"Откройте бота, чтобы привязать номер.",
        already:"Уже пользуетесь ботом? Отправьте в нём команду /phone, чтобы привязать номер, и попробуйте снова.",
-       tg:"✈️ Оформить подписку в Telegram", other:"Ввести другой номер", support:"Поддержка", title:"вход", error:"Ошибка"},
-  en: {cab:"Personal account", h1:"Sign in with your phone number", hint1:"The confirmation code will be sent to our Telegram bot.", phone:"Phone number",
+       tg:"✈️ Открыть бота", other:"Ввести другой номер", support:"Поддержка", title:"вход", error:"Ошибка"},
+  en: {link:"Sign in with a personal link", linkHelp:"Open the link provided by your administrator. Contact them if you need a new link.", cab:"Personal account", h1:"Sign in with your phone number", hint1:"The confirmation code will be sent to our Telegram bot.", phone:"Phone number",
        get:"Get code", h2:"Enter the code", sent:"If the number is linked to a subscription, a code will arrive in Telegram for the account with number", nocode:"No code? The number must be shared with the bot.", openbot:"Open the bot", code:"Code from Telegram", login:"Sign in",
        resend:"Send again", change:"Change number", h3:"Subscription not found", num:"Number", notlinked:"is not linked to any subscription.",
-       offer:"Get a subscription in our Telegram bot — it takes a minute. Payment in Telegram Stars.",
+       offer:"Open the bot to link your phone number.",
        already:"Already using the bot? Send /phone there to link your number, then try again.",
-       tg:"✈️ Get a subscription in Telegram", other:"Enter another number", support:"Support", title:"sign in", error:"Error"},
+       tg:"✈️ Open the bot", other:"Enter another number", support:"Support", title:"sign in", error:"Error"},
 };
 let LANG = (() => { try { return localStorage.getItem("hv_ulang"); } catch(e) { return null; } })()
   || D.lang || ((navigator.language || "").toLowerCase().startsWith("ru") ? "ru" : "en");
@@ -103,6 +107,7 @@ function applyLang(){
 }
 function setLang(l){ LANG = l; try { localStorage.setItem("hv_ulang", l); } catch(e) {} applyLang(); }
 applyLang();
+$(D.telegram_enabled ? "step1" : "direct").classList.remove("hide");
 let phone = "", timer;
 
 $("phone").addEventListener("input", e => {
