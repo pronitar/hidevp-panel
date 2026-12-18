@@ -322,7 +322,11 @@ def _install_script(tmp: Path, src: Path, lang: str) -> str:
 
     # A co-located work installer can replace src before the master has started.
     return f"""
+previous_mask=$(umask)
+umask 077
 exec > {quote(UPDATE_LOG)} 2>&1 || exit 1
+chmod 600 {quote(UPDATE_LOG)} || exit 1
+umask "$previous_mask"
 export HV_LANG={shlex.quote(lang)}
 previous={quote(tmp / 'previous')}
 store={quote(base / 'src')}
@@ -338,7 +342,7 @@ if [ "$rc" = 0 ]; then
     HV_PROGRESS=1 DOMAIN= bash install-master.sh </dev/null || rc=$?
     if [ "$rc" != 0 ] && [ "$rc" != 78 ] && [ -f "$previous/install-master.sh" ]; then
         echo __HV_RESTORE__
-        (cd "$previous" && DOMAIN= bash install-master.sh </dev/null) && echo __HV_RESTORED__
+        (cd "$previous" && HV_PROGRESS=1 DOMAIN= bash install-master.sh </dev/null) && echo __HV_RESTORED__
     fi
 fi
 echo "__HV_DONE__ $rc"
@@ -398,9 +402,16 @@ def agent_payload(version: str | None = None) -> dict:
     return out
 
 
+def progress_log(text: str, lines=60) -> str:
+    """Only protocol records are safe to display, including logs from older installers."""
+    pattern = r"@@P (?:node|master) (?:100|[0-9]{1,2})|__HV_(?:RESTORE__|RESTORED__|DONE__ [0-9]{1,3})"
+    records = [line for line in (text or "").splitlines() if re.fullmatch(pattern, line)]
+    return "\n".join(records[-lines:])
+
+
 def read_log(lines=60) -> str:
     try:
-        return "\n".join(UPDATE_LOG.read_text(errors="ignore").splitlines()[-lines:])
+        return progress_log(UPDATE_LOG.read_text(errors="ignore"), lines)
     except OSError:
         return ""
 

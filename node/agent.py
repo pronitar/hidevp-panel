@@ -29,7 +29,7 @@ if __package__:
 else:
     import ovpn
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 
 BASE = Path(os.environ.get("NODE_HOME", "/opt/hidevp-panel/node"))
 DATA = BASE / "data"
@@ -1459,7 +1459,8 @@ def self_update(data_b64: str, sha: str, manifest: dict | None = None) -> dict:
         raise
     lf = Path("/opt/hidevp-panel/lang")
     lang = "en" if lf.exists() and lf.read_text().strip() == "en" else "ru"
-    script = (f"cd {src} && HV_PROGRESS=1 HV_LANG={lang} bash install-node.sh </dev/null > {UPDATE_LOG} 2>&1; "
+    script = (f"previous_mask=$(umask); umask 077; : > {UPDATE_LOG} && chmod 600 {UPDATE_LOG} || exit 1; "
+              f'umask "$previous_mask"; cd {src} && HV_PROGRESS=1 HV_LANG={lang} bash install-node.sh </dev/null > {UPDATE_LOG} 2>&1; '
               f"echo \"__HV_DONE__ $?\" >> {UPDATE_LOG}; rm -rf {tmp}")
     r = run(["systemd-run", "--no-block", "--unit", f"hidevp-node-update-{int(time.time())}", "--collect",
              "--property=Type=oneshot", "bash", "-c", script])
@@ -1470,13 +1471,20 @@ def self_update(data_b64: str, sha: str, manifest: dict | None = None) -> dict:
     return {"ok": True, "started": True, "version": ver}
 
 
+def progress_log(text: str, lines=60) -> str:
+    """Only protocol records are safe to display, including logs from older installers."""
+    pattern = r"@@P (?:node|master) (?:100|[0-9]{1,2})|__HV_(?:RESTORE__|RESTORED__|DONE__ [0-9]{1,3})"
+    records = [line for line in (text or "").splitlines() if re.fullmatch(pattern, line)]
+    return "\n".join(records[-lines:])
+
+
 @guard
 async def update_log(request):
     try:
         text = Path(UPDATE_LOG).read_text(errors="ignore")
     except OSError:
         text = ""
-    return JSONResponse({"log": "\n".join(text.splitlines()[-60:]), "version": VERSION})
+    return JSONResponse({"log": progress_log(text), "version": VERSION}, headers={"cache-control": "no-store"})
 
 
 @guard

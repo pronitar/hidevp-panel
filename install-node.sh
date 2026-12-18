@@ -18,6 +18,10 @@ command -v apt-get >/dev/null || { echo "$(m "Нужна Ubuntu 22.04+/Debian 11
 
 progress() { if [ -n "${HV_PROGRESS:-}" ]; then echo "@@P node $1"; fi; }
 need_pkgs() { local p; for p in "$@"; do dpkg -s "$p" >/dev/null 2>&1 || return 0; done; return 1; }
+# Upgrade logs created by older releases may contain connection details.
+for update_log in /var/log/hidevp-update.log /var/log/hidevp-node-update.log; do
+  if [ -f "$update_log" ] && [ ! -L "$update_log" ]; then chmod 600 "$update_log"; fi
+done
 progress 5
 echo ">>> $(m "Установка пакетов" "Installing packages")"
 export DEBIAN_FRONTEND=noninteractive
@@ -234,6 +238,8 @@ fi
 chmod +x "$STORE/hidevp.sh"
 ln -sf "$STORE/hidevp.sh" /usr/local/bin/hidevp
 progress 100
+# Only a direct console installation should print connection details.
+if [ -n "${HV_PROGRESS:-}" ]; then exit 0; fi
 
 echo
 report_vpn_ports
