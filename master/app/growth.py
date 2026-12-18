@@ -191,7 +191,7 @@ async def loop(bot):
     await asyncio.sleep(90)
     while True:
         try:
-            if bot.bot:
+            if bot.bot and bot.sales_enabled():
                 await churn(bot)
                 await winback(bot)
         except Exception:

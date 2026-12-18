@@ -1,11 +1,13 @@
 import asyncio
 import json
 import logging
+import math
 import re
 import time
+from decimal import Decimal
 
-from . import promo, tg
-from .db import ex, get_setting, prices, q, q1, set_setting
+from . import core, promo, tg
+from .db import ex, get_setting, prices, q, q1, set_setting, transaction
 
 log = logging.getLogger("payments")
 
@@ -67,6 +69,11 @@ def load() -> dict:
         cfg["fiat_prices"] = old["prices"]
     if isinstance(raw.get("plans"), list) and raw["plans"]:
         cfg["plans"] = sorted({int(m) for m in raw["plans"] if int(m) in PLAN_OPTIONS})
+    # Older installs could combine manual transfers and automatic providers.
+    legacy = "manual" if cfg["manual"]["on"] and not any(
+        cfg[m]["on"] for m in METHOD_NAMES if m != "manual") else "auto"
+    mode = raw.get("mode", legacy)
+    cfg["mode"] = mode if mode in ("off", "manual", "auto") else "off"
     return cfg
 
 
@@ -74,14 +81,31 @@ def plans(cfg: dict | None = None) -> list[int]:
     return (cfg or load())["plans"]
 
 
+def _validate_price_keys(d):
+    if not isinstance(d, dict) or any(str(k) not in {str(m) for m in PLAN_OPTIONS} for k in d):
+        raise PayError("Неизвестный тариф")
+
+
+def stars_prices(d):
+    _validate_price_keys(d)
+    out = {}
+    for key, value in d.items():
+        if not re.fullmatch(r"[0-9]{1,7}", str(value)) or int(value) > 1_000_000:
+            raise PayError("Цена в звёздах должна быть целым числом от 0 до 1000000")
+        if int(value):
+            out[str(key)] = int(value)
+    return out
+
+
 def _prices(d, plan_list) -> dict:
+    _validate_price_keys(d)
     out = {}
     for m in plan_list:
         try:
-            v = round(float(str((d or {}).get(str(m), (d or {}).get(m, 0)) or 0).replace(",", ".")), 2)
+            v = float(str(d.get(str(m), d.get(m, 0))).replace(",", "."))
         except ValueError:
             raise PayError("Цена должна быть числом")
-        if v < 0 or v > 1_000_000:
+        if not math.isfinite(v) or v < 0 or v > 1_000_000 or v != round(v, 2):
             raise PayError("Цена должна быть числом")
         if v > 0:
             out[str(m)] = v
@@ -89,18 +113,60 @@ def _prices(d, plan_list) -> dict:
 
 
 def save(data: dict) -> dict:
+    with transaction():
+        cur = _validated(data)
+        if cur["mode"] == "auto" and "stars_prices" in data:
+            set_setting("prices", json.dumps(stars_prices(data["stars_prices"])))
+        set_setting("pay_methods", json.dumps(cur, ensure_ascii=False))
+        return cur
+
+
+def _validated(data):
+    if not data or not isinstance(data, dict):
+        raise PayError("Проверьте настройки оплаты")
+    for method in METHOD_NAMES:
+        fields = data.get(method, {})
+        if not isinstance(fields, dict):
+            raise PayError("Проверьте настройки оплаты")
+        for key, value in fields.items():
+            if key not in DEFAULTS[method] or type(value) is not type(DEFAULTS[method][key]):
+                raise PayError("Проверьте настройки оплаты")
     cur = load()
+    mode = data.get("mode", cur["mode"])
+    if mode not in ("off", "manual", "auto"):
+        raise PayError("Неизвестный режим оплаты")
+    if mode == "auto" and cur["mode"] != "auto" and "manual" not in data:
+        cur["manual"]["on"] = False
+    cur["mode"] = mode
+    if mode == "off":
+        return cur
     if "plans" in data:
-        pl = sorted({int(m) for m in data.get("plans") or [] if str(m).isdigit() and int(m) in PLAN_OPTIONS})
-        if not pl:
+        if not isinstance(data["plans"], list) or any(str(m) not in {str(n) for n in PLAN_OPTIONS} for m in data["plans"]):
+            raise PayError("Неизвестный тариф")
+        pl = sorted({int(m) for m in data["plans"]})
+        if not pl and mode == "auto":
             raise PayError("Включите хотя бы один тариф")
-        cur["plans"] = pl
+        if pl:
+            cur["plans"] = pl
     if "currency" in data:
-        if data["currency"] not in CURRENCIES:
+        if not isinstance(data["currency"], str) or data["currency"] not in CURRENCIES:
             raise PayError("Неизвестная валюта")
         cur["currency"] = data["currency"]
     if "fiat_prices" in data:
         cur["fiat_prices"] = _prices(data["fiat_prices"], PLAN_OPTIONS)
+    if "manual" in data:
+        c = data["manual"]
+        details = str(c.get("details", cur["manual"]["details"])).strip()[:2000]
+        cur["manual"].update(on=bool(c.get("on")), details=details,
+                             unique_code=bool(c.get("unique_code", cur["manual"].get("unique_code"))))
+    if mode == "manual":
+        cur["manual"]["on"] = True
+        if cur["manual"]["details"] and (data.get("plans") == [] or not any(
+                cur["fiat_prices"].get(str(m)) for m in cur["plans"])):
+            raise PayError("Укажите цену хотя бы для одного тарифа")
+        return cur
+    if cur["manual"]["on"] and not cur["manual"]["details"]:
+        raise PayError("Укажите реквизиты для перевода")
     if "stars" in data:
         cur["stars"]["on"] = bool(data["stars"].get("on", True))
     if "card" in data:
@@ -120,13 +186,6 @@ def save(data: dict) -> dict:
         cur["crypto"].update(on=bool(c.get("on")), token=token, testnet=bool(c.get("testnet")), assets=assets)
         if cur["crypto"]["on"] and not token:
             raise PayError("Укажите токен CryptoBot")
-    if "manual" in data:
-        c = data["manual"]
-        details = str(c.get("details", cur["manual"]["details"])).strip()[:2000]
-        cur["manual"].update(on=bool(c.get("on")), details=details,
-                             unique_code=bool(c.get("unique_code", cur["manual"].get("unique_code"))))
-        if cur["manual"]["on"] and not details:
-            raise PayError("Укажите реквизиты для перевода")
     if "yookassa" in data:
         c = data["yookassa"]
         shop = str(c.get("shop_id", cur["yookassa"]["shop_id"])).strip()
@@ -174,9 +233,8 @@ def save(data: dict) -> dict:
     for m in RUB_ONLY:
         if cur[m]["on"] and cur["currency"] != "RUB":
             raise PayError("ЮKassa, ЮMoney и Platega принимают только рубли — выберите валюту RUB")
-    if not any(cur[m]["on"] for m in METHOD_NAMES):
+    if not any(cur[m]["on"] for m in METHOD_NAMES if m != "manual"):
         raise PayError("Включите хотя бы один способ оплаты")
-    set_setting("pay_methods", json.dumps(cur, ensure_ascii=False))
     return cur
 
 
@@ -190,8 +248,10 @@ def configured(method: str, cfg: dict) -> bool:
 
 def enabled(cfg: dict | None = None) -> list[str]:
     cfg = cfg or load()
+    if cfg["mode"] == "off":
+        return []
     out = []
-    for m in METHOD_NAMES:
+    for m in (["manual"] if cfg["mode"] == "manual" else METHOD_NAMES):
         if cfg[m]["on"] and configured(m, cfg) and any(base_price(m, mm, cfg) for mm in cfg["plans"]):
             out.append(m)
     return out
@@ -244,12 +304,79 @@ def new_code() -> str:
     raise PayError("Не удалось создать код")
 
 
+def record_manual(data, admin):
+    key = str(data.get("request_id") or "")
+    text = str(data.get("amount") or "").replace(",", ".")
+    if (not re.fullmatch(r"[a-zA-Z0-9_-]{16,80}", key)
+            or not re.fullmatch(r"[1-9][0-9]{0,17}", str(data.get("user_id")))
+            or not re.fullmatch(r"[1-9][0-9]{0,4}", str(data.get("days")))
+            or not re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,2})?", text)):
+        raise PayError("Проверьте сумму, срок и идентификаторы платежа")
+    amount, days, uid = int(Decimal(text) * 100), int(data["days"]), int(data["user_id"])
+    if days > 36500 or not 1 <= amount <= 100_000_000:
+        raise PayError("Укажите сумму до 1 000 000 и срок от 1 до 36 500 дней")
+    charge = "record:" + key
+    with transaction():
+        cfg = load()
+        previous = q1("SELECT * FROM payments WHERE tg_charge_id=?", (charge,))
+        if previous:
+            if (previous["user_id"], previous["amount"], previous["days"]) != (uid, amount, days):
+                raise PayError("Номер операции уже использован для другого платежа")
+            return False
+        if cfg["mode"] != "manual":
+            raise PayError("Ручной учёт оплаты отключён")
+        user = q1("SELECT * FROM users WHERE id=?", (uid,))
+        if not user or user["forever"]:
+            raise PayError("Выберите пользователя с ограниченным сроком доступа")
+        if q1("SELECT id FROM manual_payments WHERE user_id=? AND status='claimed' "
+              "AND amount=? AND currency=? AND created>=?",
+              (uid, amount, cfg["currency"], user["created"] or 0)):
+            raise PayError("На эту сумму уже есть заявка. Проверьте и подтвердите её в разделе «Тарифы и оплата».")
+        ex("INSERT INTO payments(user_id,tg_charge_id,months,amount,created,full_amount,method,currency,days,recorded_by)"
+           " VALUES(?,?,?,?,?,?,?,?,?,?)",
+           (uid, charge, days // 30 if days % 30 == 0 else 0, amount, time.time(), amount,
+            "manual", cfg["currency"], days, admin))
+        core.extend_user(uid, days)
+        ex("UPDATE users SET suspended_until=0 WHERE id=?", (uid,))
+    return True
+
+
 def create_manual(u: dict, months: int, amount: int, full: int, p: dict | None) -> dict:
-    cfg = load()
+    with transaction():
+        cfg = load()
+        if "manual" not in enabled(cfg) or not base_price("manual", months, cfg):
+            raise PayError("Тариф недоступен.")
+        previous = latest_manual(u)
+        if previous and previous["status"] in ("new", "claimed"):
+            if previous["months"] != months:
+                raise PayError("У вас уже есть открытая заявка на другой тариф")
+            return previous
+        return _insert_manual(u, months, amount, full, p, cfg)
+
+
+def latest_manual(u):
+    return q1("SELECT * FROM manual_payments WHERE user_id=? AND created>=? "
+              "AND (status IN ('new','claimed') OR (status!='cancelled' AND created>=?)) "
+              "ORDER BY status IN ('new','claimed') DESC, id DESC LIMIT 1",
+              (u["id"], u.get("created") or 0, time.time() - 86400))
+
+
+def public_order(order):
+    if not order:
+        return None
+    details = ""
+    if order["status"] in ("new", "claimed"):
+        details = order["details"] if order["details"] is not None else load()["manual"]["details"]
+    return {"id": order["id"], "months": order["months"], "status": order["status"],
+            "price": fmt(order["amount"], order["currency"]), "code": order_ref(order),
+            "details": details}
+
+
+def _insert_manual(u, months, amount, full, p, cfg):
     code = new_code() if cfg["manual"].get("unique_code") else ""
-    oid = ex("INSERT INTO manual_payments(user_id,months,amount,full_amount,currency,promo_id,status,created,code)"
-             " VALUES(?,?,?,?,?,?,?,?,?)",
-             (u["id"], months, amount, full, cfg["currency"], p["id"] if p else 0, "new", time.time(), code))
+    oid = ex("INSERT INTO manual_payments(user_id,months,amount,full_amount,currency,promo_id,status,created,code,details)"
+             " VALUES(?,?,?,?,?,?,?,?,?,?)",
+             (u["id"], months, amount, full, cfg["currency"], p["id"] if p else 0, "new", time.time(), code, cfg["manual"]["details"]))
     return q1("SELECT * FROM manual_payments WHERE id=?", (oid,))
 
 
@@ -259,7 +386,7 @@ def order_ref(o: dict) -> str:
 
 def manual_text(order: dict, lang: str) -> str:
     import html
-    details = html.escape(load()["manual"]["details"])
+    details = html.escape(public_order(order)["details"])
     amount = fmt(order["amount"], order["currency"])
     ref = order_ref(order)
     if order.get("code"):
@@ -281,8 +408,7 @@ def manual_text(order: dict, lang: str) -> str:
 
 def manual_pending() -> list[dict]:
     return q("SELECT m.*, u.name, u.tg_username, u.tg_id FROM manual_payments m LEFT JOIN users u ON u.id=m.user_id "
-             "WHERE m.status IN ('claimed','new') AND m.created>? ORDER BY m.status='claimed' DESC, m.id DESC LIMIT 100",
-             (time.time() - 7 * 86400,))
+             "WHERE m.status IN ('claimed','new') ORDER BY m.status='claimed' DESC, m.id DESC LIMIT 100")
 
 
 def crypto_call(method: str, params: dict | None = None, cfg: dict | None = None) -> dict:
@@ -326,6 +452,8 @@ def crypto_check(cfg: dict | None = None) -> dict:
 def create_crypto_invoice(u: dict, months: int, amount: int, full: int, p: dict | None, title: str,
                           bot_username: str, chat_id: int | None) -> dict:
     cfg = load()
+    if "crypto" not in enabled(cfg) or not base_price("crypto", months, cfg):
+        raise PayError("Тариф недоступен.")
     c = cfg["crypto"]
     payload = f"cr:{months}:{u['id']}:{amount}:{p['id'] if p else 0}"
     params = {"currency_type": "fiat", "fiat": cfg["currency"], "amount": f"{amount / 100:.2f}",
@@ -529,9 +657,9 @@ def ym_verify(form: dict, secret: str) -> bool:
 def create_ext(provider: str, u: dict, months: int, amount: int, full: int, p: dict | None, title: str,
                chat_id: int | None, return_url: str) -> dict:
     cfg = load()
-    c = cfg[provider]
-    if provider not in EXT or not configured(provider, cfg):
+    if provider not in EXT or provider not in enabled(cfg) or not base_price(provider, months, cfg):
         raise PayError("Способ оплаты не настроен")
+    c = cfg[provider]
     oid = ex("INSERT INTO ext_payments(provider,user_id,months,amount,full_amount,currency,promo_id,status,chat_id,created)"
              " VALUES(?,?,?,?,?,?,?,?,?,?)", (provider, u["id"], months, amount, full, "RUB", p["id"] if p else 0,
                                               "new", chat_id or 0, time.time()))

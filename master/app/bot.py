@@ -1,18 +1,25 @@
 import asyncio
 import contextvars
 import hmac
+import hashlib
 import html
 import json
 import logging
+from urllib.parse import urlsplit
 import re
 import time
 
 from . import botui, core, devices, growth, payments, promo, tg
-from .db import ex, ex_count, get_setting, q1, set_setting, transaction
+from .db import ex, ex_count, get_setting, q1, set_setting, transaction, telegram_enabled
 from .events import request_sync
 from .tg import TelegramError
 
 log = logging.getLogger("bot")
+
+def invoice_owner(user):
+    # The VPN UUID is a credential and must not be sent to a payment provider.
+    return hashlib.sha256(("invoice:" + user["uuid"]).encode()).hexdigest()[:32]
+
 
 ORDER_CONFIRMATION = {
     "manual": "UPDATE manual_payments SET status='confirmed', decided_by=? WHERE id=? AND status IN ('new','claimed')",
@@ -48,6 +55,8 @@ class Bot:
         self.token = token
 
     async def call(self, method: str, _http_timeout: float = 20, **params):
+        if not telegram_enabled():
+            raise TelegramError("Telegram отключён")
         return await asyncio.to_thread(tg.call, self.token, method, params, _http_timeout)
 
 
@@ -66,15 +75,45 @@ class BotManager:
 
     async def start(self):
         await self.stop()
+        self.error = ""
+        if not telegram_enabled():
+            return
         token = get_setting("bot_token").strip()
         if not token:
             self.error = "Токен бота не задан"
             return
-        self.bot = Bot(token)
+        client = self.bot = Bot(token)
         try:
-            me = await self.bot.call("getMe")
+            me = await client.call("getMe")
+            if self.bot is not client or not telegram_enabled():
+                return
             self.username = me.get("username", "")
-            await self.bot.call("setMyCommands", commands=[
+            await self.refresh_commands()
+            self.error = ""
+        except TelegramError as e:
+            if self.bot is not client:
+                return
+            self.error = f"Telegram отклонил токен: {e}"
+            self.bot = None
+            return
+        except Exception as e:
+            if self.bot is not client:
+                return
+            self.error = f"Нет связи с Telegram ({tg.describe()}): {e}"
+            self.bot = None
+            return
+        if self.bot is client and telegram_enabled():
+            self.task = asyncio.create_task(self._poll())
+
+    @staticmethod
+    def sales_enabled():
+        return telegram_enabled() and bool(payments.enabled())
+
+    async def refresh_commands(self):
+        if not self.bot or not telegram_enabled():
+            return
+        try:
+            english = [
                 {"command": "start", "description": "Main menu"},
                 {"command": "buy", "description": "Buy / renew subscription"},
                 {"command": "me", "description": "My subscription"},
@@ -82,8 +121,8 @@ class BotManager:
                 {"command": "help", "description": "How to connect"},
                 {"command": "phone", "description": "Link phone for website login"},
                 {"command": "lang", "description": "Language / Язык"},
-            ])
-            await self.bot.call("setMyCommands", language_code="ru", commands=[
+            ]
+            russian = [
                 {"command": "start", "description": "Главное меню"},
                 {"command": "buy", "description": "Купить / продлить подписку"},
                 {"command": "me", "description": "Моя подписка"},
@@ -91,17 +130,13 @@ class BotManager:
                 {"command": "help", "description": "Как подключиться"},
                 {"command": "phone", "description": "Привязать номер для входа на сайт"},
                 {"command": "lang", "description": "Язык / Language"},
-            ])
-            self.error = ""
-        except TelegramError as e:
-            self.error = f"Telegram отклонил токен: {e}"
-            self.bot = None
-            return
-        except Exception as e:
-            self.error = f"Нет связи с Telegram ({tg.describe()}): {e}"
-            self.bot = None
-            return
-        self.task = asyncio.create_task(self._poll())
+            ]
+            sales = self.sales_enabled()
+            for items, options in ((english, {}), (russian, {"language_code": "ru"})):
+                commands = [c for c in items if sales or c["command"] not in ("buy", "promo")]
+                await self.bot.call("setMyCommands", commands=commands, **options)
+        except Exception as exc:
+            log.warning("Could not update Telegram commands: %s", exc)
 
     async def stop(self):
         if self.task:
@@ -115,11 +150,11 @@ class BotManager:
         self.username = ""
 
     def status(self) -> dict:
-        return {"running": bool(self.task and not self.task.done()),
+        return {"enabled": telegram_enabled(), "running": bool(telegram_enabled() and self.task and not self.task.done()),
                 "username": self.username, "error": self.error, "route": tg.describe()}
 
     async def notify(self, chat_id, text: str, **kw) -> str:
-        if not self.bot or not chat_id:
+        if not telegram_enabled() or not self.bot or not chat_id:
             return "бот не запущен" if not self.bot else "нет chat_id"
         try:
             await self.bot.call("sendMessage", chat_id=chat_id, text=text,
@@ -297,9 +332,13 @@ class BotManager:
         cfg = botui.load()
         lang = L(u)
 
+        sales = self.sales_enabled() and not (u and u.get("forever"))
+
         def visible(b):
             text = botui.label(b, lang)
             bid = b["id"]
+            if bid in ("buy", "promo", "ref") and not sales:
+                return None
             if bid == "page":
                 return {"text": text, "url": core.user_page_url(u)} if u and core.public_url() else None
             if bid == "phone":
@@ -340,7 +379,10 @@ class BotManager:
 
     def text(self, key: str, u) -> str:
         cfg = botui.load()
-        return botui.render(cfg["texts"][f"{key}_{L(u)}"], self.values(u))
+        text = cfg["texts"][f"{key}_{L(u)}"]
+        if key == "welcome" and not self.sales_enabled():
+            text = text.replace("Чтобы начать — выберите тариф.", "").replace("To start, choose a plan.", "").rstrip()
+        return botui.render(text, self.values(u))
 
     async def send(self, chat, text, kb=None):
         ctx = UI_CTX.get()
@@ -382,7 +424,7 @@ class BotManager:
         if act:
             text = "\n".join(act) + "\n\n" + text
         p = promo.get(u.get("promo_id") or 0)
-        if p:
+        if p and self.sales_enabled():
             text += T(u, f"\n🎟 Промокод <b>{html.escape(p['code'])}</b>: скидка {p['discount']}%",
                          f"\n🎟 Promo code <b>{html.escape(p['code'])}</b>: {p['discount']}% off")
         await self.send(chat, text, self.menu_kb(u))
@@ -460,11 +502,15 @@ class BotManager:
             return False
 
     async def ask_promo(self, chat, u):
+        if not self.sales_enabled() or (u and u.get("forever")):
+            return await self.send_menu(chat, u)
         self.awaiting_promo.add(u["id"])
         await self.send(chat, T(u, "🎟 Отправьте промокод одним сообщением.", "🎟 Send the promo code in one message."),
                         {"inline_keyboard": [[{"text": T(u, "« Назад", "« Back"), "callback_data": "menu"}]]})
 
     async def apply_promo(self, chat, u, code: str):
+        if not self.sales_enabled() or (u and u.get("forever")):
+            return await self.send_menu(chat, u)
         code = code.strip()[:40]
         now = time.time()
         fails = [t for t in self.promo_fails.get(u["id"], []) if now - t < 3600]
@@ -499,6 +545,8 @@ class BotManager:
         return p
 
     async def send_tariffs(self, chat, u=None):
+        if not self.sales_enabled() or (u and u.get("forever")):
+            return await self.send_menu(chat, u)
         u = self.reload(u)
         if u.get("forever"):
             return await self.send(chat, T(u, "♾ У вас бессрочная подписка — продлевать ничего не нужно.",
@@ -536,6 +584,8 @@ class BotManager:
         return base, amount, p
 
     async def buy(self, chat, u, months: int):
+        if not self.sales_enabled() or (u and u.get("forever")):
+            return await self.send_menu(chat, u)
         u = self.reload(u)
         cfg = payments.load()
         methods = [m for m in payments.enabled(cfg) if payments.base_price(m, months, cfg)]
@@ -556,6 +606,8 @@ class BotManager:
                                 f"<b>{mword(u, months)}</b>. Choose a payment method:"), {"inline_keyboard": rows})
 
     async def activate_free(self, chat, u, months, p, method="stars"):
+        if method not in payments.enabled() or u.get("forever"):
+            raise payments.PayError("Тариф недоступен.")
         cur = payments.currency(method)
         base = payments.base_price(method, months)
         await self.record_payment(chat, u["id"], months, 0, p["id"], "promo", cur,
@@ -563,6 +615,8 @@ class BotManager:
 
     def invoice_params(self, u, months: int, method: str) -> dict:
         cfg = payments.load()
+        if not telegram_enabled() or method not in payments.enabled(cfg) or u.get("forever"):
+            raise payments.PayError("Тариф недоступен.")
         base, amount, p = self._offer(u, months, method)
         if not base:
             raise payments.PayError("Тариф недоступен.")
@@ -573,7 +627,7 @@ class BotManager:
             desc += T(u, f" Промокод {p['code']}: −{p['discount']}%.", f" Promo {p['code']}: −{p['discount']}%.")
         prefix = "plan" if method == "stars" else "card"
         params = {"title": f"{title}: {mword(u, months)}"[:32], "description": desc[:255],
-                  "payload": f"{prefix}:{months}:{u['id']}:{amount}:{p['id'] if p else 0}",
+                  "payload": f"{prefix}:{months}:{u['id']}:{amount}:{p['id'] if p else 0}:{invoice_owner(u)}",
                   "currency": payments.currency(method, cfg), "prices": [{"label": mword(u, months), "amount": amount}]}
         if method == "card":
             c = cfg["card"]
@@ -586,6 +640,8 @@ class BotManager:
 
     async def pay(self, chat, u, months: int, method: str):
         u = self.reload(u)
+        if not telegram_enabled() or method not in payments.enabled() or u.get("forever"):
+            return await self.send_menu(chat, u)
         base, amount, p = self._offer(u, months, method)
         if base and amount == 0:
             return await self.activate_free(chat, u, months, p, method)
@@ -595,7 +651,7 @@ class BotManager:
             if method in payments.EXT:
                 order = await asyncio.to_thread(payments.create_ext, method, u, months, amount, base, p,
                                                 f"{get_setting('panel_title', 'VPN')}: {mword(u, months)}", chat,
-                                                self.return_url(u))
+                                                self.return_url(method))
                 return await self.send(chat, T(u, f"💳 Счёт на <b>{payments.fmt(amount, 'RUB')}</b> ({mword(u, months)}) создан.\n"
                                                   "Оплатите по кнопке ниже — подписка продлится автоматически.",
                                                   f"💳 Invoice for <b>{payments.fmt(amount, 'RUB')}</b> ({mword(u, months)}) created.\n"
@@ -650,9 +706,9 @@ class BotManager:
 
     async def manual_claim(self, chat, u, oid: int):
         o = q1("SELECT * FROM manual_payments WHERE id=? AND user_id=?", (oid, u["id"]))
-        if not o or o["status"] != "new":
+        if not o or not ex_count("UPDATE manual_payments SET status='claimed', claimed=? "
+                                 "WHERE id=? AND user_id=? AND status='new'", (time.time(), oid, u["id"])):
             return await self.send(chat, T(u, "Эта заявка уже обработана.", "This request has already been processed."))
-        ex("UPDATE manual_payments SET status='claimed', claimed=? WHERE id=?", (time.time(), oid))
         await self.send(chat, T(u, "⏳ Спасибо! Заявка отправлена администратору — подписка продлится после проверки оплаты.",
                                 "⏳ Thank you! Your request was sent to the administrator — the subscription renews once the payment is checked."),
                         self.menu_kb(u))
@@ -686,14 +742,28 @@ class BotManager:
                               + (T(u, " Напишите в поддержку: ", " Contact support: ") + html.escape(sup) if sup else ""))
         return "rejected"
 
-    def return_url(self, u) -> str:
-        if core.public_url():
-            return core.user_page_url(u)
-        return f"https://t.me/{self.username}" if self.username else "https://t.me"
+    def return_url(self, provider: str) -> str:
+        # Never disclose a subscription token or a private cabinet path to a provider.
+        try:
+            url = urlsplit(core.public_url())
+            if (url.scheme == "https" and url.hostname and url.username is None
+                    and not re.search(r"[\\\s]", url.netloc)):
+                host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+                port = f":{url.port}" if url.port else ""
+                return f"https://{host}{port}/payment/return"
+        except ValueError:
+            pass
+        if telegram_enabled() and self.username:
+            return f"https://t.me/{self.username}"
+        if provider == "yoomoney":
+            return ""
+        raise payments.PayError("Укажите публичный HTTPS-адрес панели для возврата после оплаты.")
 
     async def invoice_link(self, u, months: int, method: str) -> str:
         u = self.reload(u)
-        if not self.bot and method not in payments.EXT:
+        if method not in payments.enabled() or u.get("forever"):
+            raise payments.PayError("Тариф недоступен.")
+        if (not telegram_enabled() or not self.bot) and method not in payments.EXT:
             raise payments.PayError("Бот не запущен")
         base, amount, p = self._offer(u, months, method)
         if not base:
@@ -707,7 +777,7 @@ class BotManager:
         if method in payments.EXT:
             order = await asyncio.to_thread(payments.create_ext, method, u, months, amount, base, p,
                                             f"{get_setting('panel_title', 'VPN')}: {mword(u, months)}", u.get("tg_id"),
-                                            self.return_url(u))
+                                            self.return_url(method))
             return order["url"]
         if method == "manual":
             if not u.get("tg_id"):
@@ -834,6 +904,8 @@ class BotManager:
                                         "Thanks for your answer! We'd be glad to see you again."), self.menu_kb(u))
 
     async def send_ref(self, chat, u):
+        if not self.sales_enabled():
+            return await self.send_menu(chat, u)
         link = growth.ref_link(self.username, u)
         st = growth.ref_stats(u["id"])
         days = growth._int("ref_days", 7)
@@ -890,7 +962,8 @@ class BotManager:
             u = q1("SELECT * FROM users WHERE id=?", (uid,))
             base = payments.base_price(method, months)
             p = promo.get(pid) if pid else None
-            if not u:
+            identity = pq["invoice_payload"].split(":")[5:]
+            if not u or (identity != [invoice_owner(u)] if identity else u["tg_id"] != pq["from"]["id"]):
                 ok, err = False, "User not found, press /start / Пользователь не найден, нажмите /start."
             elif method not in payments.enabled() or pq.get("currency") != payments.currency(method):
                 ok, err = False, T(u, "Этот способ оплаты отключён — откройте тарифы заново.",
@@ -915,15 +988,38 @@ class BotManager:
             log.warning("payment ignored: method %s currency %s", method, cur)
             return
         charge = sp.get("telegram_payment_charge_id", "")
-        await self.record_payment(msg["chat"]["id"], uid, months, sp["total_amount"], pid, method, cur, charge)
+        await self.record_payment(msg["chat"]["id"], uid, months, sp["total_amount"], pid, method, cur, charge,
+                                  identity=sp["invoice_payload"].split(":")[5:])
 
     async def record_payment(self, chat, uid, months, total, pid, method, cur, charge, *,
-                             source=None, source_args=(), full_amount=None) -> bool:
+                             source=None, source_args=(), full_amount=None, identity=None) -> bool:
         if not charge:
             return False
         with transaction():
             user = q1("SELECT * FROM users WHERE id=?", (uid,))
-            if not user or q1("SELECT id FROM payments WHERE tg_charge_id=?", (charge,)):
+            if (q1("SELECT id FROM payments WHERE tg_charge_id=?", (charge,))
+                    or q1("SELECT id FROM payment_reviews WHERE charge=?", (charge,))):
+                return False
+            uncertain = not user
+            if user and identity is not None:
+                uncertain = identity != [invoice_owner(user)] if identity else user["tg_id"] != chat
+            if source:
+                table = {"manual": "manual_payments", "crypto": "crypto_invoices", "external": "ext_payments"}[source]
+                order = q1(f"SELECT user_id,created FROM {table} WHERE id=?", (source_args[-1],))
+                if not order or order["user_id"] != uid:
+                    return False
+                if user and order["created"] and order["created"] < (user["created"] or 0):
+                    uncertain = True
+            if uncertain:
+                if method == "promo":
+                    return False
+                if source:
+                    if not ex_count(ORDER_CONFIRMATION[source], source_args):
+                        return False
+                    ex(f"UPDATE {table} SET status='review' WHERE id=?", (source_args[-1],))
+                ex("INSERT INTO payment_reviews(user_id,charge,amount,currency,method,created) VALUES(?,?,?,?,?,?)",
+                   (uid, charge, total, cur, method, time.time()))
+                log.warning("Payment requires manual review for user %s (%s)", uid, method)
                 return False
             if method == "promo" and promo.check(promo.get(pid), user, months):
                 return False

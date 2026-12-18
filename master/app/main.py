@@ -1,4 +1,5 @@
 import asyncio
+import math
 import contextlib
 import base64
 import json
@@ -20,12 +21,12 @@ import hashlib
 import hmac
 import random
 
-from . import backup, botui, core, devices, growth, monitor, nodes, notices, payments, promo, qr, scan, stats, stub, update
+from . import backup, botui, core, devices, growth, monitor, nodes, notices, openvpn, payments, promo, qr, scan, stats, stub, update
 from .i18n import LANG, tr
 from .bot import manager as bot
-from .db import DEFAULT_SETTINGS, ex, get_setting, init_db, prices, q, q1, set_setting
+from .db import DEFAULT_SETTINGS, ex, get_setting, init_db, prices, q, q1, set_setting, transaction, telegram_enabled
 from .events import request_sync
-from .sync import LAST_RUN, _agent_ok, active_users, push_state, sync_loop
+from .sync import node_lock, lock_status, LAST_RUN, _agent_ok, active_users, push_state, sync_loop
 
 log = logging.getLogger("panel")
 
@@ -141,7 +142,9 @@ async def me(request: Request):
     a = current_admin(request)
     if not a:
         raise ApiError("Требуется вход", 401)
+    cfg = payments.load()
     return ok({"username": a["username"], "title": get_setting("panel_title", "VPN"),
+               "telegram_enabled": telegram_enabled(), "payment_mode": cfg["mode"], "payment_currency": cfg["currency"],
                "lang": get_setting("lang", "ru") or "ru", "version": panel_versions()["master"]})
 
 
@@ -223,6 +226,7 @@ def _vt(v: str) -> tuple:
 
 def node_out(n: dict) -> dict:
     d = {k: v for k, v in n.items() if k not in ("api_key", "cert_pem", "socks_user", "socks_pass", "mt_key", "net_last")}
+    d["api_lock_status"] = lock_status(n)
     d["socks_on"] = bool(n.get("socks_port") and n.get("socks_pass"))
     d["mt_on"] = bool(n.get("mt_port") and n.get("mt_key"))
     d["traffic"] = monitor.traffic_out(n)
@@ -301,22 +305,33 @@ async def nodes_add(request: Request):
     return ok(node_out(q1("SELECT * FROM nodes WHERE id=?", (nid,))))
 
 
+def check_detach(nid: int):
+    if openvpn.node_busy(nid):
+        raise ApiError("Сначала отключите сети OpenVPN, дождитесь синхронизации и удалите их", 409)
+
+
 async def node_one(request: Request):
     nid = int(request.path_params["id"])
     n = q1("SELECT * FROM nodes WHERE id=?", (nid,))
     if not n:
         raise ApiError("Сервер не найден", 404)
     if request.method == "DELETE":
-        try:
-            await nodes.call(n, "PUT", "/api/state", {"inbounds": [], "users": []}, timeout=15)
-        except nodes.NodeError:
-            pass
-        ex("DELETE FROM vpns WHERE node_id=?", (nid,))
-        ex("DELETE FROM nodes WHERE id=?", (nid,))
-        nodes.forget(nid)
+        async with node_lock(nid):
+            check_detach(nid)
+            try:
+                await nodes.call(n, "PUT", "/api/state", {"inbounds": [], "users": []}, timeout=15)
+            except nodes.NodeError:
+                pass
+            check_detach(nid)
+            with transaction():
+                ex("DELETE FROM vpns WHERE node_id=?", (nid,))
+                ex("DELETE FROM nodes WHERE id=?", (nid,))
+            nodes.forget(nid)
         return ok()
     if request.method == "PATCH":
         d = await body(request)
+        if d.get("key"):
+            check_detach(nid)
         if "name" in d:
             ex("UPDATE nodes SET name=? WHERE id=?", (str(d["name"]).strip()[:60], nid))
         if d.get("country_code"):
@@ -340,6 +355,7 @@ async def node_one(request: Request):
         if d.get("key"):
             k = nodes.parse_key(d["key"])
             pem = await asyncio.to_thread(nodes.fetch_cert, k["host"], k["port"], k["fp"])
+            check_detach(nid)
             ex("UPDATE nodes SET host=?, port=?, api_key=?, cert_pem=? WHERE id=?",
                (k["host"], k["port"], k["api_key"], pem, nid))
             nodes.forget(nid)
@@ -512,7 +528,11 @@ async def port_guard(node_id: int, port: int, vid: int | None, force: bool = Fal
         busy[int(n["socks_port"])] = "SOCKS5"
     if protocol != "mtproto" and n.get("mt_port") and n.get("mt_key"):
         busy[int(n["mt_port"])] = "MTProto"
-    free = [p for p in PORT_CANDIDATES if p not in busy and p != port]
+    def check_openvpn():
+        if openvpn.port_used(node_id, port):
+            raise ApiError(f"Порт {port} занят OpenVPN", 409, {"code": "port_busy", "suggest": []})
+    check_openvpn()
+    free = [p for p in PORT_CANDIDATES if p not in busy and p != port and not openvpn.port_used(node_id, p)]
 
     if port in busy:
         r = await _reach(n, free[:5]) if free else None
@@ -522,6 +542,7 @@ async def port_guard(node_id: int, port: int, vid: int | None, force: bool = Fal
     if force or udp_only:
         return {"checked": False}
     r = await _reach(n, [port] + free[:4])
+    check_openvpn()
     if r is None:
         return {"checked": False}
     pr = r.get(port)
@@ -664,6 +685,53 @@ def vpn_secrets(vid: int, v: dict, regen: bool = False):
             ex("UPDATE vpns SET obfs=? WHERE id=?", (secrets.token_urlsafe(12), vid))
 
 
+async def ovpn_push(nid: int):
+    node = q1("SELECT * FROM nodes WHERE id=?", (nid,))
+    if not node:
+        return "Сервер не найден"
+    if not _agent_ok(node, "2.0.0"):
+        return "Обновите work до 2.0.0 или новее"
+    return await push_state(node, active_users())
+
+
+async def ovpn_api(request: Request):
+    if request.method == "GET":
+        return JSONResponse(openvpn.overview(), headers={"cache-control": "no-store"})
+    network = request.path_params.get("id")
+    action = request.path_params.get("action")
+    data = await body(request)
+    if action == "issue":
+        try:
+            profile = await openvpn.issue(network, data, ovpn_push)
+        finally:
+            # Reconcile a possible revocation even after a timeout or interrupted download.
+            request_sync()
+        return Response(profile, media_type="application/x-openvpn-profile", headers={
+            "content-disposition": f'attachment; filename="hidevp-{network}.ovpn"',
+            "cache-control": "private, no-store", "pragma": "no-cache",
+        })
+    if action == "sync":
+        error = await ovpn_push(openvpn.network_node(network))
+        if error:
+            raise ApiError(error, 502)
+        return ok()
+    if action == "revoke":
+        profile_id = data.get("profile_id")
+        if type(profile_id) is not int or not 1 <= profile_id < 2**63:
+            raise ApiError("Выберите профиль OpenVPN")
+        result = openvpn.revoke(network, profile_id)
+    elif action is not None:
+        raise ApiError("Неизвестное действие", 404)
+    elif request.method == "PATCH":
+        result = openvpn.update(network, data)
+    elif request.method == "DELETE":
+        result = openvpn.remove(network)
+    else:
+        result = openvpn.create(data)
+    request_sync()
+    return ok(result)
+
+
 async def vpns_list(request: Request):
     if request.method == "POST":
         d = await body(request)
@@ -710,70 +778,116 @@ async def vpn_one(request: Request):
     return ok(vpn_out(q1("SELECT * FROM vpns WHERE id=?", (vid,))))
 
 
+async def account_fields(request: Request) -> dict:
+    try:
+        data = await request.json()
+    except ValueError:
+        raise ApiError("Некорректные данные пользователя")
+    if not isinstance(data, dict):
+        raise ApiError("Некорректные данные пользователя")
+    fields = {}
+    for key in ("name", "note", "phone", "lang"):
+        if key in data:
+            value = data[key]
+            if not isinstance(value, str):
+                raise ApiError("Некорректное поле " + key)
+            value.encode("utf-8")
+            if key == "phone":
+                phone = core.normalize_phone(value)
+                if value.strip() and not phone:
+                    raise ApiError("Неверный номер телефона")
+                value = phone
+            elif key == "lang" and value not in ("ru", "en"):
+                raise ApiError("Некорректный язык")
+            elif key == "name":
+                value = value.strip()[:80]
+            fields[key] = value[:500]
+    for key in ("forever", "enabled", "block_torrent"):
+        if key in data:
+            if data[key] not in (True, False):
+                raise ApiError("Некорректное поле " + key)
+            fields[key] = int(data[key])
+    for key in ("device_limit", "traffic_limit_gb", "used_gb", "expires_at", "days"):
+        if key not in data:
+            continue
+        raw = data[key]
+        try:
+            if isinstance(raw, bool):
+                raise ValueError
+            value = float(raw)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError
+            if key == "device_limit":
+                if not value.is_integer() or value > 2147483647:
+                    raise ValueError
+                fields[key] = int(value)
+            elif key in ("traffic_limit_gb", "used_gb"):
+                size = int(value * core.GB)
+                if size >= 2**63:
+                    raise ValueError
+                if key == "used_gb":
+                    fields.update(used_up=0, used_down=size)
+                else:
+                    fields["traffic_limit"] = size
+            else:
+                if key == "days":
+                    if request.method != "POST" or "expires_at" in data:
+                        raise ValueError
+                    value = time.time() + value * core.DAY if value else 0
+                if value > 253402214400:
+                    raise ValueError
+                core.fmt_date(value)
+                fields["expires_at"] = value
+        except (ValueError, TypeError, OverflowError, OSError):
+            raise ApiError("Некорректное поле " + key)
+    if "expires_at" in fields or "forever" in fields:
+        fields.update(notified_3d=0, notified_exp=0)
+    return fields
+
+
+def save_account(uid, fields):
+    if "phone" in fields:
+        core.update_phone(uid, fields.pop("phone"))
+    if fields:
+        ex(f"UPDATE users SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), uid))
+
+
 async def users_list(request: Request):
     if request.method == "POST":
-        d = await body(request)
-        u = core.create_user(name=str(d.get("name") or "").strip()[:80])
-        if d.get("forever"):
-            ex("UPDATE users SET forever=1 WHERE id=?", (u["id"],))
-        days = float(d.get("days") or 0)
-        if days:
-            core.extend_user(u["id"], days)
-        ex("UPDATE users SET traffic_limit=?, device_limit=?, note=? WHERE id=?",
-           (int(float(d.get("traffic_limit_gb") or 0) * core.GB), int(d.get("device_limit") or 0),
-            str(d.get("note") or ""), u["id"]))
+        fields = await account_fields(request)
+        fields.setdefault("traffic_limit", 0)
+        fields.setdefault("device_limit", 0)
+        with transaction():
+            uid = core.create_user()["id"]
+            save_account(uid, fields)
+            result = ok(core.user_public(q1("SELECT * FROM users WHERE id=?", (uid,))))
         request_sync()
-        return ok(core.user_public(q1("SELECT * FROM users WHERE id=?", (u["id"],))))
+        return result
     return ok([core.user_public(u) for u in q("SELECT * FROM users ORDER BY id DESC")])
 
 
 async def user_one(request: Request):
     uid = int(request.path_params["id"])
+    if request.method in ("DELETE", "PATCH"):
+        fields = await account_fields(request) if request.method == "PATCH" else {}
+        with transaction():
+            u = q1("SELECT * FROM users WHERE id=?", (uid,))
+            if not u:
+                raise ApiError("Пользователь не найден", 404)
+            if request.method == "DELETE":
+                ex("INSERT INTO archived_users(id,uuid,tg_id,deleted) VALUES(?,?,?,?)",
+                   (uid, u["uuid"], u["tg_id"], time.time()))
+                ex("DELETE FROM users WHERE id=?", (uid,))
+                CODES.pop(u["phone"], None)
+            else:
+                save_account(uid, fields)
+        request_sync()
+        if request.method == "DELETE":
+            return ok()
     u = q1("SELECT * FROM users WHERE id=?", (uid,))
     if not u:
         raise ApiError("Пользователь не найден", 404)
-    if request.method == "DELETE":
-        ex("DELETE FROM users WHERE id=?", (uid,))
-        request_sync()
-        return ok()
-    if request.method == "PATCH":
-        d = await body(request)
-        fields = {}
-        if "name" in d:
-            fields["name"] = str(d["name"]).strip()[:80]
-        if "phone" in d:
-            ph = core.normalize_phone(d["phone"]) if str(d["phone"]).strip() else ""
-            if str(d["phone"]).strip() and not ph:
-                raise ApiError("Неверный номер телефона")
-            if ph:
-                core.set_user_phone(uid, ph)
-            else:
-                fields["phone"] = ""
-        if "note" in d:
-            fields["note"] = str(d["note"])[:500]
-        if "expires_at" in d:
-            fields["expires_at"] = float(d["expires_at"] or 0)
-            fields["notified_3d"] = fields["notified_exp"] = 0
-        if "traffic_limit_gb" in d:
-            fields["traffic_limit"] = int(float(d["traffic_limit_gb"] or 0) * core.GB)
-        if "device_limit" in d:
-            fields["device_limit"] = max(0, int(d["device_limit"] or 0))
-        if d.get("lang") in ("ru", "en"):
-            fields["lang"] = d["lang"]
-        if "forever" in d:
-            fields["forever"] = 1 if d["forever"] else 0
-            fields["notified_3d"] = fields["notified_exp"] = 0
-        if "block_torrent" in d:
-            fields["block_torrent"] = 1 if d["block_torrent"] else 0
-        if "enabled" in d:
-            fields["enabled"] = 1 if d["enabled"] else 0
-        if "used_gb" in d:
-            fields["used_up"] = 0
-            fields["used_down"] = int(float(d["used_gb"] or 0) * core.GB)
-        if fields:
-            ex(f"UPDATE users SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), uid))
-        request_sync()
-    d = core.user_public(q1("SELECT * FROM users WHERE id=?", (uid,)))
+    d = core.user_public(u)
     d["links"] = core.user_links(d)
     d["devices"] = devices.list_for(uid)
     d["device_mode"] = devices.mode()
@@ -806,6 +920,8 @@ async def user_action(request: Request):
             devices.remove(uid, int(d.get("id") or 0))
         return ok()
     elif act == "message":
+        if not telegram_enabled() or not bot.bot:
+            raise ApiError("Бот не запущен")
         u = q1("SELECT tg_id FROM users WHERE id=?", (uid,))
         if not u["tg_id"]:
             raise ApiError("У пользователя нет Telegram")
@@ -820,7 +936,7 @@ def promo_out(p: dict) -> dict:
     d = dict(p)
     d["plans"] = promo.plan_list(p)
     d["stats"] = promo.stats(p["id"])
-    d["bot_link"] = f"https://t.me/{bot.username}?start={p['code']}" if bot.username else ""
+    d["bot_link"] = f"https://t.me/{bot.username}?start={p['code']}" if telegram_enabled() and bot.username else ""
     t = time.time()
     d["state"] = ("disabled" if not p["enabled"] else "expired" if p["expires_at"] and p["expires_at"] < t
                   else "exhausted" if p["max_uses"] and p["used"] >= p["max_uses"] else "active")
@@ -882,6 +998,7 @@ def _zip_response(data: bytes, name: str) -> Response:
 async def after_restore():
     nodes._ctx_cache.clear()
     request_sync()
+    CODES.clear()
     asyncio.create_task(bot.start())
 
 
@@ -943,12 +1060,50 @@ async def backup_loop():
 
 
 def _pay_out(cfg: dict) -> dict:
-    return {"config": cfg, "enabled": payments.enabled(cfg), "currencies": payments.CURRENCIES,
+    enabled = site_methods({}, cfg)
+    warning = ""
+    if cfg["mode"] == "auto" and not any(m != "manual" for m in enabled):
+        warning = ("Нет доступных автоматических способов оплаты. Проверьте цены и подключите "
+                   "ЮKassa, ЮMoney, Platega или работающего бота Telegram с настроенным способом оплаты.")
+    return {"config": cfg, "enabled": enabled, "warning": warning, "currencies": payments.CURRENCIES,
             "assets": list(payments.CRYPTO_ASSETS), "stars_prices": {str(k): v for k, v in prices().items()},
             "plan_options": list(payments.PLAN_OPTIONS),
             "methods": {m: {"ru": n[0], "en": n[1], "ready": payments.configured(m, cfg)} for m, n in payments.METHOD_NAMES.items()},
             "pending": payments.manual_pending(), "bot": bot_status(), "admins": admin_notify_state(),
             "yoomoney_hook": (core.public_url() + "/pay/yoomoney") if core.public_url() else ""}
+
+
+async def pay_record(request: Request):
+    try:
+        recorded = payments.record_manual(await body(request), current_admin(request)["username"])
+    except payments.PayError as e:
+        raise ApiError(str(e))
+    if recorded:
+        request_sync()
+    return ok(duplicate=not recorded)
+
+
+async def user_cancel(request: Request):
+    with transaction():
+        u = find_user_by_token(request.path_params["token"])
+        oid = request.path_params["id"]
+        if not u or not q1("SELECT id FROM manual_payments WHERE id=? AND user_id=? AND created>=? AND status='new'",
+                           (oid, u["id"], u["created"] or 0)):
+            raise ApiError("Заявка недоступна для отмены", 409)
+        ex("UPDATE manual_payments SET status='cancelled' WHERE id=? AND status='new'", (oid,))
+    return ok({"manual_order": None})
+
+
+async def user_claim(request: Request):
+    with transaction():
+        u = find_user_by_token(request.path_params["token"])
+        oid = request.path_params["id"]
+        if not u or not q1("SELECT id FROM manual_payments WHERE id=? AND user_id=? AND created>=?",
+                           (oid, u["id"], u["created"] or 0)):
+            raise ApiError("Заявка не найдена", 404)
+        ex("UPDATE manual_payments SET status='claimed', claimed=? WHERE id=? AND status='new'", (time.time(), oid))
+        order = q1("SELECT * FROM manual_payments WHERE id=?", (oid,))
+        return ok({"manual_order": payments.public_order(order)})
 
 
 async def pay_manual(request: Request):
@@ -966,11 +1121,16 @@ async def pay_settings(request: Request):
     if request.method == "PUT":
         try:
             cfg = payments.save(await body(request))
+            if bot.bot:
+                asyncio.create_task(bot.refresh_commands())
         except payments.PayError as e:
             raise ApiError(str(e))
     else:
         cfg = payments.load()
-    return ok(_pay_out(cfg))
+    result = _pay_out(cfg)
+    if request.method == "GET":
+        result["reviews"] = q("SELECT user_id,charge,amount,currency,method,created FROM payment_reviews ORDER BY id DESC")
+    return ok(result)
 
 
 async def pay_check_crypto(request: Request):
@@ -992,13 +1152,20 @@ async def user_pay(request: Request):
         raise ApiError("Слишком много запросов. Попробуйте через час.", 429)
     d = await body(request)
     try:
-        method, months = str(d.get("method", "")), int(d.get("months") or 0)
+        method, months = str(d.get("method", "")), int(str(d.get("months") or 0))
     except (TypeError, ValueError):
         raise ApiError("Тариф недоступен.")
-    if method not in payments.enabled() or months not in payments.plans() or u.get("forever"):
+    cfg = payments.load()
+    if method not in site_methods(u, cfg) or not payments.base_price(method, months, cfg):
         raise ApiError("Тариф недоступен.")
     LANG.set(core.user_lang(u))
     try:
+        if method == "manual":
+            base, amount, discount = bot._offer(u, months, method)
+            if amount == 0:
+                raise payments.PayError("free")
+            order = payments.create_manual(u, months, amount, base, discount)
+            return ok({"manual_order": payments.public_order(order)})
         url = await bot.invoice_link(u, months, method)
     except payments.PayError as e:
         if str(e) == "free":
@@ -1010,21 +1177,33 @@ async def user_pay(request: Request):
     return ok({"url": url})
 
 
+def site_methods(u: dict, cfg: dict) -> list:
+    if u.get("forever"):
+        return []
+    ready = telegram_enabled() and bot.bot and bot.status()["running"] and not bot.error
+    return [method for method in payments.enabled(cfg)
+            if method in payments.EXT or method == "manual" or ready]
+
+
 def site_plans(u: dict) -> list:
     cfg = payments.load()
+    methods = site_methods(u, cfg)
+    if not methods:
+        return []
     p = promo.get(u.get("promo_id") or 0)
     if p and promo.check(p, u):
         p = None
     out = []
-    for m in payments.plan_months(cfg):
+    for m in payments.plans(cfg):
         opts = []
-        for meth in payments.enabled(cfg):
+        for meth in methods:
             base, cost = payments.quote(meth, m, p, cfg)
             if base:
                 cur = payments.currency(meth, cfg)
                 opts.append({"method": meth, "price": payments.fmt(cost, cur), "full": payments.fmt(base, cur),
                              "discount": cost != base})
-        out.append({"months": m, "options": opts})
+        if opts:
+            out.append({"months": m, "options": opts})
     return out
 
 
@@ -1061,7 +1240,7 @@ async def notice_send(request: Request):
     n = notices.get(int(request.path_params["id"]))
     if not n:
         raise ApiError("Уведомление не найдено")
-    if not bot.bot:
+    if not telegram_enabled() or not bot.bot:
         raise ApiError("Бот не запущен")
     ex("UPDATE notices SET sent_at=? WHERE id=?", (time.time(), n["id"]))
     asyncio.create_task(notices.broadcast(bot, n))
@@ -1102,7 +1281,7 @@ def admin_notify_state() -> dict:
 
 
 async def admin_link(request: Request):
-    if not bot.username:
+    if not telegram_enabled() or not bot.username:
         raise ApiError("Бот не запущен")
     code = secrets.token_hex(4).upper()
     set_setting("admin_link", json.dumps({"code": code, "until": time.time() + 900}))
@@ -1110,6 +1289,8 @@ async def admin_link(request: Request):
 
 
 async def admin_test(request: Request):
+    if not telegram_enabled() or not bot.bot:
+        raise ApiError("Бот не запущен")
     if not bot.admin_ids():
         raise ApiError("Не указан ни один Telegram ID администратора")
     await bot.notify_admins(TA_test())
@@ -1178,6 +1359,8 @@ async def update_state(request: Request):
 
 async def update_master(request: Request):
     d = await body(request)
+    if d.get("rollback") and any(openvpn.node_busy(n["id"]) for n in q("SELECT id FROM nodes")):
+        raise ApiError("Откат требует предварительного удаления сетей OpenVPN", 409)
     try:
         res = await asyncio.to_thread(update.start_master_update, str(d.get("version") or "") or None,
                                       bool(d.get("rollback")))
@@ -1204,6 +1387,8 @@ async def node_update(request: Request):
     version, rollback = str(d.get("version") or "") or None, bool(d.get("rollback"))
     try:
         payload = await asyncio.to_thread(update.agent_payload, version)
+        if _vt(payload["version"]) < (2, 0, 0):
+            check_detach(nid)
         if version:
             update.target_check(payload["version"], info.get("version", ""), rollback)
         elif not payload["version"] or _vt(payload["version"]) <= _vt(info.get("version", "")):
@@ -1298,7 +1483,7 @@ async def notify_update(st: dict):
          "Update: admin panel → Updates."))
 
 
-SETTING_KEYS = ("panel_title", "public_url", "bot_token", "admin_tg_ids", "support",
+SETTING_KEYS = ("panel_title", "public_url", "bot_enabled", "bot_token", "admin_tg_ids", "support",
                 "default_traffic_limit_gb", "default_device_limit", "tg_route", "tg_node_id", "tg_proxy", "lang",
                 "auto_select", "client_fragment", "stub_on", "stub_kind", "stub_title", "stub_html", "cabinet_path",
                 "hide_node_api") + tuple(k for k in DEFAULT_SETTINGS if k.startswith("app_")) + (
@@ -1315,7 +1500,7 @@ APP_FLAGS = ("app_web", "app_ping_open", "app_pin", "app_expand", "app_hide", "a
 APP_CHOICES = {"app_ping": ("", "proxy", "proxy-head", "tcp", "icmp"), "app_sort": ("", "without", "ping", "alphabet"),
                "app_autoconnect": ("", "lastused", "lowestdelay", "random")}
 RESERVED_PATHS = {"sub", "u", "api", "assets", "logout", "favicon.ico", "robots.txt"}
-TG_KEYS = ("bot_token", "tg_route", "tg_node_id", "tg_proxy")
+TG_KEYS = ("bot_enabled", "bot_token", "tg_route", "tg_node_id", "tg_proxy")
 
 
 def validate_app_setting(k: str, v: str) -> str:
@@ -1351,8 +1536,16 @@ def _b64h(text: str) -> str:
     return "base64:" + base64.b64encode(text.encode()).decode()
 
 
+def public_support() -> str:
+    value = get_setting("support").strip()
+    if not telegram_enabled() and (re.fullmatch(r"@?[A-Za-z0-9_]{4,32}", value) or
+                                   re.match(r"(?i)(tg:|(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)(?:/|$))", value)):
+        return ""
+    return value
+
+
 def support_url() -> str:
-    sup = get_setting("support").strip()
+    sup = public_support()
     if sup.startswith(("http://", "https://")):
         return sup
     if re.fullmatch(r"@?[A-Za-z0-9_]{4,32}", sup):
@@ -1418,13 +1611,25 @@ async def settings(request: Request):
     if request.method == "PUT":
         d = await body(request)
         old_tg = [get_setting(k) for k in TG_KEYS]
+        if "bot_enabled" in d:
+            if str(d["bot_enabled"]) not in ("0", "1"):
+                raise ApiError("Укажите 0 или 1 для Telegram")
+            if str(d["bot_enabled"]) == "0":
+                if not str(d.get("bot_token") or "").strip():
+                    d.pop("bot_token", None)
+                if telegram_enabled() and d.get("confirm_bot_disable") is not True:
+                    pending = q1("SELECT id FROM manual_payments WHERE status IN ('new','claimed') LIMIT 1")
+                    if pending or {"stars", "card"}.intersection(payments.enabled()):
+                        raise ApiError("Проверьте незавершённые оплаты и заявки. После отключения бот не получит "
+                                       "подтверждения платежей Telegram.", 409, {"confirm_bot_disable": True})
+        changes = {}
         for k in SETTING_KEYS:
             if k in d:
                 v = str(d[k]).strip()
                 if k == "public_url":
                     v = v.rstrip("/")
-                    if v and not v.startswith(("http://", "https://")):
-                        raise ApiError("Публичный адрес должен начинаться с http:// или https://")
+                    if v and not v.startswith("https://") and v != "http://127.0.0.1:" + get_setting("web_port"):
+                        raise ApiError("Для публичного адреса требуется HTTPS")
                 if k.startswith("app_"):
                     v = validate_app_setting(k, v)
                 if k in ("auto_select", "client_fragment", "stub_on", "hide_node_api") + APP_FLAGS + FLAG_KEYS:
@@ -1440,8 +1645,6 @@ async def settings(request: Request):
                     v = str(n)
                 if k == "device_mode" and v not in ("ip", "hwid", "both"):
                     raise ApiError("Неизвестный способ подсчёта устройств")
-                if k == "scan_ban" and v == "0" and get_setting("scan_ban") == "1":
-                    ex("UPDATE scanners SET banned_until=0")
                 if k == "stub_kind" and v not in stub.KINDS:
                     raise ApiError("Неизвестный вид страницы-заглушки")
                 if k == "stub_html":
@@ -1462,14 +1665,25 @@ async def settings(request: Request):
                     raise ApiError("Неизвестный способ подключения к Telegram")
                 if k == "tg_proxy" and v and not v.startswith(("socks5://", "socks5h://", "http://", "https://")):
                     raise ApiError("Прокси: формат socks5://host:port или http://host:port")
-                set_setting(k, v)
-        if get_setting("stub_on") == "1" and not get_setting("cabinet_path"):
-            set_setting("cabinet_path", "c-" + secrets.token_hex(4))
+                changes[k] = v
+        if "prices" in d:
+            try:
+                changes["prices"] = json.dumps(payments.stars_prices(d["prices"]))
+            except payments.PayError as e:
+                raise ApiError(str(e))
+        with transaction():
+            if changes.get("scan_ban") == "0" and get_setting("scan_ban") == "1":
+                ex("UPDATE scanners SET banned_until=0")
+            for key, value in changes.items():
+                set_setting(key, value)
+            if get_setting("stub_on") == "1" and not get_setting("cabinet_path"):
+                set_setting("cabinet_path", "c-" + secrets.token_hex(4))
+            if not telegram_enabled():
+                set_setting("admin_link", "")
+        if not telegram_enabled():
+            CODES.clear()
         if "hide_node_api" in d or "sub_hide_offline" in d:
             request_sync()
-        if "prices" in d:
-            pr = {str(int(m)): int(p) for m, p in d["prices"].items() if int(p) > 0}
-            set_setting("prices", json.dumps(pr))
         if [get_setting(k) for k in TG_KEYS] != old_tg or d.get("restart_bot"):
             try:
                 await asyncio.wait_for(asyncio.shield(bot.start()), timeout=25)
@@ -1500,8 +1714,8 @@ async def subscription(request: Request):
     headers = app_headers(u)
     if dev != "ok":
         en = core.user_lang(u) == "en"
-        msg = ((f"Device limit reached ({devices.limit_for(u)}). Unlink an old device on your page or in the bot."
-                if en else f"Достигнут лимит устройств ({devices.limit_for(u)}). Отвяжите старое устройство на своей странице или в боте.")
+        msg = ((f"Device limit reached ({devices.limit_for(u)}). Unlink an old device on your page."
+                if en else f"Достигнут лимит устройств ({devices.limit_for(u)}). Отвяжите старое устройство на своей странице.")
                if dev == "limit" else
                ("Open the subscription in Happ or INCY." if en else "Откройте подписку в приложении Happ или INCY."))
         headers["announce"] = _b64h(msg)
@@ -1535,18 +1749,23 @@ async def user_page(request: Request):
         "mtproxy": [{"name": x["name"], "cc": (x["cc"] or "").lower() if re.fullmatch(r"[A-Za-z]{2}", x["cc"] or "") else "",
                      "url": x["url"]} for x in core.mt_links(u)],
         "ref": ({"link": growth.ref_link(bot.username, u), **growth.ref_stats(u["id"]),
-                 "days_bonus": growth._int("ref_days", 7)} if get_setting("ref_on", "0") == "1" and bot.username else None),
+                 "days_bonus": growth._int("ref_days", 7)} if bot.sales_enabled() and get_setting("ref_on", "0") == "1" and bot.username else None),
         "sub_url": core.sub_url(u), "happ": core.happ_link(u), "incy": core.incy_link(u), "qr": qr.svg(core.sub_url(u)),
         "logged_in": request.cookies.get(USER_COOKIE) == u["token"],
         "servers": [{"name": core.render_name(r["name"], u, r["n_name"] or ""), "flag": core.flag(r["n_cc"]),
                      "cc": (r["n_cc"] or "").lower() if re.fullmatch(r"[A-Za-z]{2}", r["n_cc"] or "") else ""}
                     for r in core._vpn_rows()],
-        "bot": bot.username, "support": get_setting("support"), "lang": core.user_lang(u),
+        "telegram_enabled": telegram_enabled(), "bot": bot.username if telegram_enabled() else "",
+        "support": public_support(), "lang": core.user_lang(u),
+        "payment_mode": payments.load()["mode"],
+        "manual_order": payments.public_order(payments.latest_manual(u)),
         "plans": [] if u.get("forever") else site_plans(u),
         "notices": notices.public(u, core.user_lang(u)),
         "promo": (lambda p: {"code": p["code"], "discount": p["discount"]} if p and not promo.check(p, u) else None)(
             promo.get(u.get("promo_id") or 0)),
     }
+    if not data["plans"]:
+        data["promo"] = None
     page = (STATIC / "user.html").read_text(encoding="utf-8")
     page = page.replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/"))
     return HTMLResponse(page, headers={"cache-control": "no-store"})
@@ -1558,6 +1777,21 @@ async def user_device(request: Request):
         raise ApiError("Пользователь не найден", 404)
     devices.remove(u["id"], int(request.path_params["id"]))
     return ok()
+
+
+async def payment_return(request: Request):
+    # A browser redirect is not proof of payment. Never read or echo query parameters.
+    en = request.headers.get("accept-language", "").lower().startswith("en")
+    title = "Return to your account" if en else "Возврат в личный кабинет"
+    hint = ("Go back to the original tab and refresh the page to check your subscription. "
+            "If you closed it, reopen your personal link." if en else
+            "Вернитесь в исходную вкладку и обновите страницу, чтобы проверить срок доступа. "
+            "Если вы закрыли вкладку, снова откройте личную ссылку.")
+    return HTMLResponse(f"""<!doctype html><html lang="{'en' if en else 'ru'}"><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
+        <style>body{{color-scheme:light dark;font:17px/1.5 system-ui;max-width:34em;margin:12vh auto;padding:1.5em}}
+        h1{{font-size:1.45em}}</style><main><h1>{title}</h1><p>{hint}</p></main></html>""",
+        headers={"cache-control": "no-store", "referrer-policy": "no-referrer"})
 
 
 async def yoomoney_hook(request: Request):
@@ -1634,7 +1868,7 @@ async def node_ip_hook(request: Request):
 async def growth_api(request: Request):
     keys = ("trial_days", "trial_phone", "ref_on", "ref_days", "ref_new_days", "wb_on", "wb_days", "wb_discount",
             "wb_valid", "churn_on")
-    return ok({"settings": {k: get_setting(k) for k in keys}, "report": growth.report(), "bot": bot.username,
+    return ok({"settings": {k: get_setting(k) for k in keys}, "report": growth.report(), "bot": bot.username if telegram_enabled() else "",
                "churn_labels": {k: {"ru": v[0], "en": v[1]} for k, v in growth.CHURN.items()}})
 
 
@@ -1712,7 +1946,7 @@ async def user_lang(request: Request):
 
 USER_COOKIE = "hv_u"
 CODE_TTL = 300
-CODES: dict[str, dict] = {}
+CODES = core.login_codes
 AUTH_HITS: dict[str, list[float]] = {}
 
 
@@ -1727,7 +1961,7 @@ def _rate(key: str, limit: int, window: int) -> bool:
 
 
 def bot_link() -> str:
-    return f"https://t.me/{bot.username}" if bot.username else ""
+    return f"https://t.me/{bot.username}" if telegram_enabled() and bot.username else ""
 
 
 def not_found(request: Request = None):
@@ -1761,7 +1995,8 @@ def cabinet_page(request: Request):
     tok = request.cookies.get(USER_COOKIE)
     if tok and find_user_by_token(tok):
         return RedirectResponse(f"/u/{tok}", status_code=302)
-    data = {"title": get_setting("panel_title", "VPN"), "bot": bot_link(), "support": get_setting("support"),
+    data = {"title": get_setting("panel_title", "VPN"), "bot": bot_link(), "support": public_support(),
+            "telegram_enabled": telegram_enabled(),
             "lang": get_setting("lang", "ru") or "ru"}
     page = (STATIC / "login.html").read_text(encoding="utf-8")
     page = page.replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/"))
@@ -1769,6 +2004,8 @@ def cabinet_page(request: Request):
 
 
 async def auth_request(request: Request):
+    if not telegram_enabled():
+        raise ApiError("Вход по телефону отключён. Используйте личную ссылку.", 403)
     d = await body(request)
     phone = core.normalize_phone(d.get("phone", ""))
     if not phone:
@@ -1790,18 +2027,32 @@ async def auth_request(request: Request):
     if not _rate("phone:" + phone, 5, 3600):
         raise ApiError("Слишком много кодов для этого номера. Попробуйте через час.", 429)
     code = f"{random.SystemRandom().randint(0, 999999):06d}"
-    if not await bot.send_login_code(u["tg_id"], code, core.user_lang(u)):
+    pending = {"user_id": u["id"], "token": u["token"], "created": time.time(), "attempts": 0}
+    CODES[phone] = pending
+    try:
+        sent = await bot.send_login_code(u["tg_id"], code, core.user_lang(u))
+    finally:
+        if CODES.get(phone) is pending:
+            CODES.pop(phone)
+        else:
+            pending = None
+    if not sent:
         raise ApiError("Не удалось отправить код в Telegram. Откройте бота и нажмите /start.", 503)
-    CODES[phone] = {"code": code, "user_id": u["id"], "created": time.time(), "attempts": 0}
+    if pending:
+        CODES[phone] = dict(pending, code=code)
     return ok({"status": "sent", "wait": 60, "bot": bot_link()})
 
 
 async def auth_verify(request: Request):
+    if not telegram_enabled():
+        raise ApiError("Вход по телефону отключён. Используйте личную ссылку.", 403)
     d = await body(request)
     phone = core.normalize_phone(d.get("phone", ""))
     entry = CODES.get(phone)
     if not _rate("verify:" + client_ip(request), 30, 3600):
         raise ApiError("Слишком много запросов. Попробуйте через час.", 429)
+    if entry and "code" not in entry:
+        raise ApiError("Дождитесь отправки кода")
     if not entry or time.time() - entry["created"] > CODE_TTL:
         CODES.pop(phone, None)
         raise ApiError("Неверный или устаревший код. Запросите новый.")
@@ -1812,7 +2063,8 @@ async def auth_verify(request: Request):
     if not hmac.compare_digest(str(d.get("code", "")).strip(), entry["code"]):
         raise ApiError(f"Неверный код. Осталось попыток: {5 - entry['attempts']}")
     CODES.pop(phone, None)
-    u = q1("SELECT * FROM users WHERE id=?", (entry["user_id"],))
+    u = q1("SELECT * FROM users WHERE id=? AND phone=? AND token=?",
+           (entry["user_id"], phone, entry.get("token")))
     if not u:
         raise ApiError("Пользователь не найден")
     resp = ok({"redirect": f"/u/{u['token']}"})
@@ -1843,6 +2095,19 @@ MAX_BODY = 2 * 1024 * 1024
 BIG_BODY = 101 * 1024 * 1024
 
 
+def admin_allowed(peer: str) -> bool:
+    import ipaddress
+    rule = get_setting("admin_allow", "local")
+    if rule == "public":
+        return True
+    try:
+        addr = ipaddress.ip_address(peer)
+        return addr.is_loopback or (rule != "local" and any(
+            addr in ipaddress.ip_network(net) for net in rule.split()))
+    except ValueError:
+        return False
+
+
 class SecurityMiddleware:
 
     def __init__(self, app):
@@ -1853,6 +2118,12 @@ class SecurityMiddleware:
             return await self.app(scope, receive, send)
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         path = scope.get("path", "")
+        peer = (scope.get("client") or ("",))[0]
+        base = scope["app"].state.base
+        if (path == base or path.startswith(base + "/")) and not admin_allowed(peer):
+            return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
+        if scope.get("scheme") == "http" and peer not in ("127.0.0.1", "::1"):
+            return await JSONResponse({"error": "HTTPS required"}, status_code=403)(scope, receive, send)
         if scope["method"] not in ("GET", "HEAD", "OPTIONS") and "/api/" in path:
             origin = headers.get("origin", "")
             if origin and origin != "null":
@@ -1936,6 +2207,9 @@ def build_app() -> Starlette:
         Route(base + "/api/payments/check-ext", api(pay_check_ext), methods=["POST"]),
         Route(base + "/api/nodes/{id:int}/{action}", api(node_action), methods=["POST"]),
         Route(base + "/api/reload", api(reload_all), methods=["POST"]),
+        Route(base + "/api/openvpn", api(ovpn_api), methods=["GET", "POST"]),
+        Route(base + "/api/openvpn/{id:int}", api(ovpn_api), methods=["PATCH", "DELETE"]),
+        Route(base + "/api/openvpn/{id:int}/{action}", api(ovpn_api), methods=["POST"]),
         Route(base + "/api/vpns", api(vpns_list), methods=["GET", "POST"]),
         Route(base + "/api/vpns/{id:int}", api(vpn_one), methods=["GET", "PATCH", "DELETE"]),
         Route(base + "/api/users", api(users_list), methods=["GET", "POST"]),
@@ -1962,6 +2236,7 @@ def build_app() -> Starlette:
         Route(base + "/api/notices/{id:int}/send", api(notice_send), methods=["POST"]),
         Route(base + "/api/payments", api(pay_settings), methods=["GET", "PUT"]),
         Route(base + "/api/payments/check-crypto", api(pay_check_crypto), methods=["POST"]),
+        Route(base + "/api/payments/record", api(pay_record), methods=["POST"]),
         Route(base + "/api/payments/manual/{id:int}/{action}", api(pay_manual), methods=["POST"]),
         Route(base + "/api/backups/create", api(backup_create), methods=["POST"]),
         Route(base + "/api/backups/{name}", api(backup_file), methods=["GET", "POST", "DELETE"]),
@@ -1969,8 +2244,11 @@ def build_app() -> Starlette:
         Route("/sub/{token}", subscription),
         Route("/u/{token}", user_page),
         Route("/u/{token}/lang", user_lang, methods=["POST"]),
+        Route("/u/{token}/manual/{id:int}/cancel", api(user_cancel, auth=False), methods=["POST"]),
+        Route("/u/{token}/manual/{id:int}/claim", api(user_claim, auth=False), methods=["POST"]),
         Route("/u/{token}/pay", api(user_pay, auth=False), methods=["POST"]),
         Route("/u/{token}/device/{id:int}", api(user_device, auth=False), methods=["DELETE"]),
+        Route("/payment/return", payment_return),
         Route("/pay/yoomoney", yoomoney_hook, methods=["POST"]),
         Route("/api/node/ip", node_ip_hook, methods=["POST"]),
         Route("/", home),

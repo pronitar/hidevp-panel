@@ -10,7 +10,7 @@ from urllib.parse import quote, urlencode
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from .db import ex, get_setting, q, q1
+from .db import ex, get_setting, q, q1, transaction
 
 GB = 1024 ** 3
 DAY = 86400
@@ -57,8 +57,23 @@ def fmt_phone(d: str) -> str:
     return "+" + d if d else ""
 
 
+login_codes: dict[str, dict] = {}
+
+
 def set_user_phone(user_id: int, phone: str):
-    ex("UPDATE users SET phone='' WHERE phone=? AND id!=?", (phone, user_id))
+    with transaction():
+        update_phone(user_id, phone)
+
+
+def update_phone(user_id: int, phone: str):
+    """Call inside the transaction that updates the account."""
+    user = q1("SELECT phone FROM users WHERE id=?", (user_id,))
+    if not user or user["phone"] == phone:
+        return
+    login_codes.pop(user["phone"], None)
+    if phone:
+        login_codes.pop(phone, None)
+        ex("UPDATE users SET phone='' WHERE phone=? AND id!=?", (phone, user_id))
     ex("UPDATE users SET phone=? WHERE id=?", (phone, user_id))
 
 

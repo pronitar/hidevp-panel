@@ -2,7 +2,7 @@
   <img src="docs/logo.svg" height="80" alt="HideVP">
 </p>
 
-<p align="center"><b>VPN service management panel on Xray</b></p>
+<p align="center"><b>VPN service management panel on Xray and OpenVPN</b></p>
 
 <p align="center">
   <b>English</b> · <a href="README.ru.md">Русский</a>
@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/Ubuntu%20%7C%20Debian-supported-2563eb" alt="Ubuntu | Debian">
 </p>
 
-**HideVP Panel** is an open-source, self-hosted VPN service management platform powered by Xray. Manage a single server or a network of nodes, users, subscriptions and payments from one web dashboard on your own infrastructure.
+**HideVP Panel** is an open-source, self-hosted VPN service management platform powered by Xray and OpenVPN. Manage a single server or a network of nodes, users, subscriptions and payments from one web dashboard on your own infrastructure.
 
 [Quick start](#quick-start) · [Screenshots](#screenshots) · [Features](#features) · [Releases](https://github.com/pronitar/hidevp-panel/releases) · [Feedback](https://github.com/pronitar/hidevp-panel/issues/2)
 
@@ -25,12 +25,14 @@
 | Capability | What you get |
 | --- | --- |
 | Multi-node management | Central dashboard, monitoring and diagnostics |
-| VPN protocols | VLESS, Trojan, Reality, Shadowsocks-2022, Hysteria2 |
+| VPN protocols | VLESS, Trojan, Reality, Shadowsocks-2022, Hysteria2, OpenVPN |
 | Users and subscriptions | Plans, device and traffic limits, personal pages |
 | Telegram and payments | Built-in bot, registration, renewals, promo codes and payments |
 | Operations | Backups, signed updates and rollback |
 
 ## Quick start
+
+> The command below downloads the published release. For a local build, run “bash ./hidevp.sh” from the extracted hidevp-panel folder and check the version before confirming.
 
 On a supported Ubuntu or Debian server, launch the installation menu:
 
@@ -74,7 +76,32 @@ The master panel manages nodes, users and subscriptions. Happ and INCY clients c
 - **Server monitoring.** Telegram alerts when a server is down or back, Xray stops, disk or memory is full.
 - **Hoster traffic limits.** Monthly or daily volume per server; a server that used up its limit leaves subscriptions until the new period. Offline servers can be hidden automatically.
 
+### OpenVPN for a group of devices
+
+Upgrade the master and the selected work node to 2.0.1. Active OpenVPN networks restart once when upgrading from 2.0.0. On nodes with multiple IP addresses, the server replies from the address the client contacted. In OpenVPN, create a network, select a node, an unused UDP port from 1024 to 65535 and a dedicated private IPv4 /24 subnet. Avoid overlap with the node, office, clients and other tunnels. Select members explicitly. Telegram and payments are optional.
+
+- Company resources. Select private office networks reachable from the node and optionally a DNS server within them. For example, use 192.168.10.3 for 192.168.10.0/24. Internet access stays direct. The node needs an existing route to the office. Office hosts see the node’s outgoing address because of NAT.
+- Shared network. Members of one group reach each other by tunnel IP. Review the firewall on each device before sharing services.
+- Full tunnel. The node uses NAT for public IPv4 internet traffic and blocks private destinations and other clients. DNS defaults to 1.1.1.1. IPv6 is redirected for blocking at the node. Check actual DNS, IPv6 and local routes on each client against your policy.
+
+Work requires systemd, OpenVPN with data-ciphers support, TUN, iptables and ip6tables. Check the UDP port with your provider. Office and full tunnel modes require IPv4 forwarding. After reviewing FORWARD rules, enable it via hidevp → Xray → 6 if needed. This host-wide setting persists across reboots and network deletion.
+
+Wait for node confirmation, then issue one .ovpn file per device. It contains a private key and can be downloaded only once. Deliver it securely and import it into an OpenVPN client. If lost, revoke it, wait for synchronization and issue a new one. The Xray subscription link remains separate.
+
+Certificate and access expiry are independent. Each network has up to 253 device addresses. Profile limits are counted separately from Xray connections. Xray usage counters exclude OpenVPN traffic. User suspension also affects OpenVPN after synchronization.
+
+A change to the authorized profile list restarts that network and can interrupt sessions. Wait for work to confirm revocation. After 10 minutes without successful synchronization, or on firewall recovery failure, work stops managed OpenVPN networks on that node.
+
+The master database and full backups contain private network keys. Restrict access and encrypt backups at rest. Before restoring, disable the networks and wait for confirmation. Use a full replacement. Restored networks are disabled and their profiles revoked. Enable the required networks and issue new profiles. Remove disabled networks before downgrading to a version without OpenVPN.
+
 ### Users and payments
+
+On a new installation, Telegram and payments are off. Upgrades keep existing settings. Switching modes preserves payment history. Telegram is optional. Give users a private link when the bot is off. Phone sign-in requires the bot.
+
+- Off. Set an expiry date or grant unlimited access in the user card. Extending access alone creates no payment.
+- Manual. Record the amount received and the number of days in the user card. Add bank details to let customers report transfers from their personal page. Verify the transfer with your bank and approve the request once. Do not enter the same transfer again in the user card.
+- Automatic. YooKassa, YooMoney and Platega work without the bot. Telegram Stars, Telegram card payments and CryptoBot require the bot. Reconcile outstanding invoices before disabling an integration and retain provider access.
+
 - **Users.** Fixed-term or lifetime subscriptions, traffic and device limits, torrent blocking, traffic reset, link reissue, Telegram messages, payment history.
 - **Devices by HWID.** Device limits by IP, by app (HWID from Happ and INCY) or both; users unlink old devices themselves.
 - **Plans.** Terms from 1 to 24 months, prices in Telegram Stars and in ₽, $, €, ₸, ₴, Br.
@@ -146,7 +173,7 @@ Step-by-step instructions are in the admin panel: "Documentation" → "Camouflag
   - node servers in the countries you need.
 - Nodes need access to github.com: Xray-core is installed from there.
 - A Telegram bot (created with @BotFather).
-- Recommended: a domain with an A record pointing to the master server's IP. Without a domain the admin panel works over `http://IP:port`, and the password is sent unencrypted.
+- Public subscriptions and user pages require a domain with HTTPS. Without a domain, use local access through SSH.
 
 ## Installation
 
@@ -173,13 +200,17 @@ On first start the menu asks for a language: 1 — English, 2 — Русский
 Choose **"Install the master panel"** in the menu (or "Install both on this server" if the server will also be a VPN node). The menu asks for a domain:
 
 - **you have a domain** — enter it (the A record must already point to the server). If nginx is running on the server, a separate site and a certbot certificate are added; other sites are not touched. Without nginx, Caddy is installed;
-- **no domain** — press Enter; the panel runs on `http://IP:random_port`. A domain can be added later: `hidevp` → "Domain & certificate".
+- Press Enter to skip the domain. Use the SSH port forwarding command printed by the installer. You can add a domain later in the hidevp menu.
 
 At the end the admin panel address, login and password are shown — save them.
+
+Upgrading from 1.7.4 without a domain binds HTTP to 127.0.0.1. Use SSH port forwarding. For HTTPS without an allowlist, upgrade over SSH. The installer uses ADMIN_IP or the SSH client address. If neither is available, unattended upgrades stop before replacing files. Existing access rules are preserved. Run hidevp-panel admin-access to check them. Use hidevp-panel admin-allow 192.0.2.10 with your own IP or hidevp-panel admin-allow local for local access only. Check access before ending your SSH session.
 
 ### 3. Work panels (nodes)
 
 On each VPN server choose **"Install the work panel"**. Xray-core and the agent are installed and BBR is enabled. At the end you get a table of free VPN ports and a **`NODE-…` key** to connect the node to the master.
+
+When installing a separate node, provide the outbound IPv4 address of the master (MASTER_IP). Allow only the master to reach the management port at your hosting provider. Check API protection after pairing. If the address changes, update the provider rule and the master address in the node’s hidevp menu.
 
 If the master is installed with a domain and the same server will run a VPN, port 443 is taken by the website — use another port for the VPN (for example, 8443).
 
@@ -187,8 +218,8 @@ If the master is installed with a domain and the same server will run a VPN, por
 
 1. **Servers → Connect server** — paste the `NODE-…` key of each node.
 2. **VPN → Create** — choose a server, a protocol and a transport; the port is filled in automatically.
-3. **Telegram bot** — the token from @BotFather, link administrators ("Link my Telegram" button). If the master is in Russia: "Telegram connection" → "Via a connected server" and pick a foreign node.
-4. **Plans & payments** — terms, prices and payment methods.
+3. Telegram is optional. Give users a private link when the bot is off. Phone sign-in requires the bot.
+4. If needed, enable manual or automatic payments.
 5. **Settings** — service name, public address, support contact, default limits.
 6. **"Reload panel"** at the top, then **"Check"** on each server — every item should be green.
 7. **Backups** — turn on automatic backups.
@@ -198,11 +229,11 @@ If the master is installed with a domain and the same server will run a VPN, por
 | Server | Port | Purpose |
 |---|---|---|
 | master | 80 and 443 | with a domain: website, admin panel, subscriptions |
-| master | from installation | without a domain: website, admin panel, subscriptions |
-| node | from installation | work panel API (key access only) |
+| master | 127.0.0.1 | local port, keep closed to the Internet |
+| node | from installation | work API, master only with key |
 | node | your VPN ports (443, 8443…) | VPN traffic: TCP; UDP for Hysteria2, TCP and UDP for Shadowsocks |
 
-If your hosting provider has an external firewall (security groups), open these ports there. The installers and the panel open ports in `ufw` themselves.
+Open only required ports. Check both the host firewall and the provider rules.
 
 ## The `hidevp` menu
 
@@ -212,7 +243,7 @@ The `hidevp` command opens the menu from anywhere. The items depend on what is i
 |---|---|
 | Admin login details | Admin panel address and login |
 | Change admin credentials/settings | Login, password, secret path, port, name |
-| Domain & certificate | Add or change a domain, reissue the certificate, go back to IP |
+| Domain & certificate | Add or change a domain, reissue the certificate, switch to local access |
 | Show / Reissue node key | The `NODE-…` key for the master panel |
 | Xray: restart / reinstall | Restart, update Xray-core, fix log permissions |
 | Restart services / Logs | Restart the panels and view logs |
@@ -270,10 +301,10 @@ The **"Backups"** section of the admin panel.
 - Session cookie is `HttpOnly`, `SameSite=Strict`, and `Secure` over HTTPS. Origin check for state-changing requests, CSP, `X-Frame-Options` and HSTS headers.
 - Website phone login: a 6-digit code valid for 5 minutes, 5 attempts, request limits per number, IP and server. The response is the same for any number, so it can't reveal whether a number is registered.
 - Price, currency and promo code are checked before payment; a repeated payment is not counted twice.
-- Connection to nodes is HTTPS with a pinned certificate and a 256-bit key. The node management port is closed to everyone except the master panel.
+- The node certificate fingerprint is checked at pairing. Check API protection separately from connection status.
 - Nodes verify the Ed25519 signature of an update package and refuse unsigned packages.
 - Domains, paths and service names in VPN settings are validated, request size is limited, and a backup archive is checked before restore.
-- nginx hides its version; requests by IP without a domain are rejected.
+- The nginx response to unknown domains depends on existing virtual hosts.
 - The database, backups, node keys and Xray logs are accessible to root only.
 
 ## Project structure
@@ -332,7 +363,7 @@ Start with **Servers → Check**: it shows the cause of most VPN problems.
 | A server's IP changed | Work panel 1.7.2 reports the new IP to the master panel within 5 minutes. On older versions: update the server (`hidevp` → "Update the panel") — the new version reports the IP itself |
 | "Port is used by another program" | Usually an old x-ui: `x-ui stop && systemctl disable x-ui`, then "Reload panel". Or choose another port |
 | Xray does not start | The error is shown on the server card; `hidevp` → Xray → fix permissions or reinstall |
-| The master panel can't reach a server after its IP changed | With a domain: update the A record, servers reopen access by themselves within minutes (work panel 1.7.1). Without a domain: on the server `hidevp` → Xray → "Open the work panel API" |
+| Master IP changed | When installing a separate node, provide the outbound IPv4 address of the master (MASTER_IP). Allow only the master to reach the management port at your hosting provider. Check API protection after pairing. If the address changes, update the provider rule and the master address in the node’s hidevp menu. |
 | "Own site" doesn't work | In "Check", look at "Own site … works". Check the domain's A record (no Cloudflare orange cloud) and that port 80 is open at the hoster. Log: `journalctl -u hidevp-caddy -n 30` |
 | After a while the connection to all servers is lost | If "Check" is green and another network (Wi-Fi ↔ mobile) works, it's blocking on the provider side: try XHTTP, Hysteria2, another port, camouflage site or IP. If everyone drops at once, run `journalctl -u xray -u hidevp-node --since "1 hour ago"`, `df -h`, `free -m` on the node. Turn on "Auto server selection" so the app moves to a working server by itself |
 | The app connects but there is no internet | "Check" on the server; refresh the subscription in the app, try XHTTP, another protocol (e.g. Hysteria2), another port or camouflage site |

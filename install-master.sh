@@ -45,6 +45,8 @@ port_busy_or_vpn() { port_busy "$1" || vpn_uses_port "$1"; }
 PUBLIC_IP=$(curl -4 -s --max-time 8 https://api.ipify.org || true)
 [ -n "$PUBLIC_IP" ] || PUBLIC_IP=$(hostname -I | awk '{print $1}')
 
+check_master_access || exit $?
+
 say "$(m "Копирование файлов в" "Copying files to") $DEST"
 mkdir -p "$DEST"
 RELKEY=""; [ -f "$DEST/app/release_key.pub" ] && RELKEY=$(cat "$DEST/app/release_key.pub")
@@ -89,7 +91,7 @@ if [ -z "$DOMAIN" ] && [ -t 0 ]; then
   if [ "$FIRST" = 1 ]; then
     echo "$(m "Укажите домен для панели (например, hidevp.ru)." "Enter a domain for the panel (e.g. example.com).")"
     echo "$(m "A-запись домена должна указывать на этот сервер:" "The domain's A record must point to this server:") $PUBLIC_IP"
-    read -rp "$(m "Домен (Enter — без домена, доступ по http://IP:порт): " "Domain (Enter — no domain, access via http://IP:port): ")" DOMAIN
+    read -rp "$(m "Домен (Enter — без домена, доступ через SSH): " "Domain (Enter — no domain, access via SSH): ")" DOMAIN
   else
     echo "$(m "Текущий адрес:" "Current URL:") $(setting public_url)"
     read -rp "$(m "Новый домен (Enter — оставить как есть): " "New domain (Enter — keep as is): ")" DOMAIN
@@ -154,6 +156,9 @@ server {
     listen 80;
     listen [::]:80;
     server_name $names;
+    access_log off;
+    error_log /dev/null;
+    if (\$scheme = http) { return 404; }
     client_max_body_size 100m;   # загрузка резервной копии
 
     location / {
@@ -210,6 +215,8 @@ EOF
   open_port 80; open_port "$pub"
 }
 
+# Initialize access before enabling a proxy, even if the existing URL is unchanged.
+hidevp-panel admin-access
 INIT_ARGS=()
 if [ -n "$DOMAIN" ]; then
   INTERNAL=$(setting web_port); [ -n "$INTERNAL" ] || INTERNAL=$(free_port)
@@ -237,8 +244,7 @@ if [ -n "$DOMAIN" ]; then
   [[ "$PUBLIC_URL" == *":"[0-9]* ]] || SITE_ON_443=1
 elif [ "$FIRST" = 1 ]; then
   PUB=$(free_port)
-  open_port "$PUB"
-  INIT_ARGS=(--port "$PUB" --listen 0.0.0.0 --public-url "http://$PUBLIC_IP:$PUB")
+  INIT_ARGS=(--port "$PUB" --listen 127.0.0.1 --public-url "http://127.0.0.1:$PUB")
 fi
 
 echo
@@ -249,7 +255,13 @@ harden_nginx() {
   command -v nginx >/dev/null || return 0
   [ -e /etc/nginx/sites-available/hidevp-panel.conf ] || [ -e /etc/nginx/conf.d/hidevp-panel.conf ] || return 0
   [ -d /etc/nginx/conf.d ] || return 0
-  local f=/etc/nginx/conf.d/hidevp-hardening.conf
+  local f
+  for f in /etc/nginx/sites-available/hidevp-panel.conf /etc/nginx/conf.d/hidevp-panel.conf; do
+    if [ -f "$f" ] && grep -q '^# HideVP Panel' "$f" && ! grep -q 'access_log off;' "$f"; then
+      sed -i '/^server {/a\    access_log off;\n    error_log /dev/null;' "$f"
+    fi
+  done
+  f=/etc/nginx/conf.d/hidevp-hardening.conf
   if ! grep -rqsE "^[[:space:]]*server_tokens" /etc/nginx/nginx.conf /etc/nginx/conf.d /etc/nginx/sites-enabled 2>/dev/null || [ -f "$f" ]; then
     echo "server_tokens off;" > "$f"
     nginx -t >/dev/null 2>&1 || rm -f "$f"
@@ -321,7 +333,14 @@ else
   echo "  $(m "Master-панель обновлена. Данные сохранены." "Master panel updated. Data preserved.")"
   hidevp-panel info
 fi
-echo "  $(m "Сайт для пользователей (вход по номеру):" "User website (phone login):") $(setting public_url)/"
+if [[ "$(setting public_url)" == https://* ]]; then
+  echo "  $(m "Сайт для пользователей (вход по номеру):" "User website (phone login):") $(setting public_url)/"
+else
+  PORT=$(setting web_port)
+  echo "$(m "Публичный HTTP отключён. Для личных ссылок подключите домен с HTTPS. Для входа запустите на своём компьютере и оставьте окно открытым" "Public HTTP is disabled. User links require HTTPS. Run on your computer and leave the terminal open")"
+  echo "ssh -N -L $PORT:127.0.0.1:$PORT root@$PUBLIC_IP"
+  echo "$(m "Затем откройте локальный адрес панели, указанный выше." "Then open the local panel URL shown above.")"
+fi
 if [ "${SITE_ON_443:-}" = 1 ] || port_owner 443 | grep -qE "nginx|caddy"; then
   echo
   echo "  $(m "Порт 443 на этом сервере занят сайтом панели." "Port 443 on this server is used by the panel website.")"

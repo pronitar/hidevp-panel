@@ -9,19 +9,20 @@ import zipfile
 from contextlib import ExitStack, closing
 from pathlib import Path
 
-from .db import DATA, DB_PATH, SCHEMA, MIGRATIONS, conn, get_setting
+from . import openvpn
+from .db import DATA, DB_PATH, SCHEMA, MIGRATIONS, conn, get_setting, migrate_users, reserve_user_ids, init_service_modes
 
 BACKUP_DIR = DATA / "backups"
 KEEP_AUTO = 10
 PERIODS = {"day": 86400, "week": 7 * 86400, "month": 30 * 86400}
-ACCESS_SETTINGS = ("web_port", "web_path", "listen_host", "public_url")
+ACCESS_SETTINGS = ("web_port", "web_path", "listen_host", "public_url", "admin_allow")
 MAX_SIZE = 100 * 1024 * 1024
 PARTS = {
     "users": ("users", "devices"),
     "servers": ("nodes",),
     "vpns": ("vpns",),
     "stats": (),
-    "payments": ("payments", "crypto_invoices", "manual_payments", "ext_payments"),
+    "payments": ("payments", "crypto_invoices", "manual_payments", "ext_payments", "archived_users", "payment_reviews"),
     "promos": ("promos", "promo_uses"),
     "notices": ("notices", "notice_msgs"),
     "settings": ("settings",),
@@ -66,6 +67,9 @@ def clean_parts(parts) -> tuple:
 
 
 def _strip(c: sqlite3.Connection, parts: tuple):
+    # Only a complete replacement may carry a network identity. VACUUM below removes free pages.
+    for table in ("openvpn_profiles", "openvpn_members", "openvpn_networks"):
+        c.execute(f"DELETE FROM {table}")
     keep = {t for p in parts for t in PARTS[p]}
     if "stats" in parts:
         keep.add("users")
@@ -222,13 +226,42 @@ def restore(data: bytes, mode: str) -> dict:
         src, meta = _open_upload(data, td)
         stack.callback(src.close)
         parts = clean_parts(meta.get("parts")) if meta.get("parts") else ALL_PARTS
-        before = auto_backup("before-restore")
+        if "settings" in parts:
+            init_service_modes(src)
+            src.commit()
+        stack.enter_context(openvpn.restore_lock)
         dst = conn()
+        full_replace = mode == "replace" and parts == ALL_PARTS
+        if not full_replace and src.execute("SELECT 1 FROM openvpn_networks LIMIT 1").fetchone():
+            raise BackupError("Для переноса OpenVPN нужна полная копия и режим замены. Частичные копии не содержат ключей OpenVPN.")
+        if dst.execute("SELECT 1 FROM openvpn_networks LIMIT 1").fetchone():
+            if full_replace:
+                if dst.execute("""SELECT 1 FROM openvpn_networks WHERE enabled=1 OR error<>''
+                                  OR synced_hash<>? LIMIT 1""", (openvpn._digest([]),)).fetchone():
+                    raise BackupError("Отключите все сети OpenVPN и дождитесь подтверждения узлов перед заменой базы")
+            elif {"users", "servers", "vpns"}.intersection(parts):
+                raise BackupError("Нельзя менять владельцев или узлы при существующих сетях OpenVPN. "
+                                  "Используйте полную копию и режим замены после отключения сетей.")
+        if full_replace:
+            # Never reactivate an older grant after restoring an earlier snapshot.
+            src.execute("UPDATE openvpn_profiles SET revoked=1")
+            src.execute("""UPDATE openvpn_networks SET enabled=0,synced_hash='',synced_at=0,
+                           error='',sessions_known=0,online='[]'""")
+            src.commit()
+            if any(src.execute(f"PRAGMA foreign_key_check({table})").fetchone()
+                   for table in ("openvpn_members", "openvpn_profiles", "openvpn_networks")):
+                raise BackupError("Нарушена привязка OpenVPN в копии")
+        before = auto_backup("before-restore")
+        floor = dst.execute("SELECT seq FROM sqlite_sequence WHERE name='users'").fetchone()[0]
+        if mode == "replace" and parts == ALL_PARTS:
+            migrate_users(src, floor)
         keep_settings = {k: get_setting(k) for k in ACCESS_SETTINGS}
+        if not keep_settings["admin_allow"].strip():
+            keep_settings["admin_allow"] = "local"
         admins = [dict(r) for r in dst.execute("SELECT * FROM admins")]
         sessions = [dict(r) for r in dst.execute("SELECT * FROM sessions")]
         if mode == "replace" and parts != ALL_PARTS:
-            stats = _replace_parts(src, dst, parts)
+            stats = _replace_parts(src, dst, parts, meta.get("references") or {})
         elif mode == "replace":
             src.backup(dst)
             dst.execute("DELETE FROM admins")
@@ -243,8 +276,11 @@ def restore(data: bytes, mode: str) -> dict:
                 merge_db.row_factory = sqlite3.Row
                 merge_db.execute("PRAGMA foreign_keys=ON")
                 stats = _merge(src, merge_db, parts, meta.get("references") or {})
+        if "users" in parts:
+            from .core import login_codes
+            login_codes.clear()
         for k, v in keep_settings.items():
-            if v:
+            if v or k == "admin_allow":
                 dst.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
     return {"mode": mode, "parts": list(parts), "stats": stats, "auto_backup": before.name, "from_version": meta.get("version", "?"),
             "from_created": meta.get("created", 0)}
@@ -279,13 +315,25 @@ def _traffic_only(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
     return n
 
 
-def _replace_parts(src: sqlite3.Connection, dst: sqlite3.Connection, parts: tuple) -> dict:
+def _replace_parts(src: sqlite3.Connection, dst: sqlite3.Connection, parts: tuple, refs: dict) -> dict:
     dst.execute("PRAGMA foreign_keys=OFF")
     dst.execute("BEGIN")
     try:
         traffic = []
+        current = _reference_ids(dst, "users")
+        incoming = _reference_ids(src, "users") if "users" in parts else dict(refs.get("users", []))
+        # Replacement keeps numeric keys. Refuse ambiguous ownership across parts.
+        for part, tables in (("payments", ("payments", "manual_payments", "crypto_invoices", "ext_payments",
+                                           "payment_reviews")), ("promos", ("promos", "promo_uses"))):
+            if ("users" in parts) == (part in parts):
+                continue
+            origin = src if part in parts else dst
+            for table in tables:
+                for uid, in origin.execute(f"SELECT DISTINCT user_id FROM {table} WHERE user_id>0"):
+                    if current.get(uid) != incoming.get(uid):
+                        raise BackupError("Разные владельцы одного номера. Используйте объединение копий.")
         if "users" in parts and "stats" not in parts:
-            traffic = dst.execute("SELECT used_up, used_down, id FROM users").fetchall()
+            traffic = dst.execute("SELECT used_up, used_down, uuid FROM users WHERE uuid IS NOT NULL").fetchall()
         marks = ",".join("?" * len(ACCESS_SETTINGS))
         for part in parts:
             for t in PARTS[part]:
@@ -296,7 +344,10 @@ def _replace_parts(src: sqlite3.Connection, dst: sqlite3.Connection, parts: tupl
                     continue
                 dst.execute(f"DELETE FROM {t}")
                 _copy_table(src, dst, t)
-        dst.executemany("UPDATE users SET used_up=?, used_down=? WHERE id=?", [tuple(r) for r in traffic])
+        dst.executemany("UPDATE users SET used_up=?, used_down=? WHERE uuid=?", [tuple(r) for r in traffic])
+        if dst.execute("SELECT 1 FROM archived_users JOIN users USING(id)").fetchone():
+            raise BackupError("Номер пользователя уже в архиве. Используйте объединение копий.")
+        reserve_user_ids(dst)
         if "stats" in parts and "users" not in parts:
             _traffic_only(src, dst)
         dst.execute("DELETE FROM vpns WHERE node_id NOT IN (SELECT id FROM nodes)")
@@ -406,6 +457,14 @@ def _merge(src: sqlite3.Connection, dst: sqlite3.Connection, parts: tuple, refs:
                 st["devices"] += 1
         if "stats" in parts and "users" not in parts:
             st["traffic_upd"] = _traffic_only(src, dst)
+        for archived in rows("archived_users", "payments"):
+            existing = match("archived_users", uuid=archived["uuid"])
+            if not existing:
+                dst.execute("UPDATE sqlite_sequence SET seq=seq+1 WHERE name='users'")
+                existing = dst.execute("SELECT seq FROM sqlite_sequence WHERE name='users'").fetchone()[0]
+                dst.execute("INSERT INTO archived_users(id,uuid,tg_id,deleted) VALUES(?,?,?,?)",
+                            (existing, archived["uuid"], archived["tg_id"], archived["deleted"]))
+            user_map[archived["id"]] = existing
         pay_map = reference_map("payments")
         charge_map = {}
         for table in ("crypto_invoices", "manual_payments", "ext_payments"):
@@ -428,6 +487,12 @@ def _merge(src: sqlite3.Connection, dst: sqlite3.Connection, parts: tuple, refs:
                     charge_map[f"manual:{r['id']}"] = f"manual:{order_id}"
                 elif table == "ext_payments" and not r["ext_id"]:
                     charge_map[f"{r['provider']}:{r['id']}"] = f"{r['provider']}:{order_id}"
+        for review in rows("payment_reviews", "payments"):
+            review = dict(review)
+            review["user_id"] = user_map.get(review["user_id"])
+            review["charge"] = charge_map.get(review["charge"], review["charge"])
+            if not match("payment_reviews", charge=review["charge"]):
+                upsert("payment_reviews", review, None)
         for r in rows("payments", "payments"):
             r = dict(r)
             r["user_id"] = user_map.get(r["user_id"])

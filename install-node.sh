@@ -21,46 +21,78 @@ need_pkgs() { local p; for p in "$@"; do dpkg -s "$p" >/dev/null 2>&1 || return 
 progress 5
 echo ">>> $(m "Установка пакетов" "Installing packages")"
 export DEBIAN_FRONTEND=noninteractive
-PKGS=(python3 python3-venv python3-pip curl openssl iproute2 unzip)
+PKGS=(python3 python3-venv python3-pip curl openssl iproute2 unzip iptables)
 if need_pkgs "${PKGS[@]}"; then
   apt-get update -qq || echo "!!! $(m "apt-get update завершился с ошибкой (сломанный сторонний репозиторий?) — продолжаю" "apt-get update failed (broken third-party repo?) — continuing")"
   apt-get install -y -qq "${PKGS[@]}" >/dev/null
 else
   echo "    $(m "Нужные пакеты уже установлены" "Required packages are already installed")"
 fi
+if ! [ -x /usr/sbin/openvpn ]; then
+  apt-get install -y -qq openvpn >/dev/null || {
+    apt-get update -qq && apt-get install -y -qq openvpn >/dev/null ||
+      echo "!!! $(m "Не удалось установить OpenVPN. Xray остаётся доступен, повторите apt-get install openvpn." "Could not install OpenVPN. Xray is unaffected. Retry apt-get install openvpn.")"
+  }
+fi
 progress 20
 
 . "$SRC/ports.sh"
+if [ -f /opt/hidevp-panel/master/data/panel.db ]; then
+  check_master_access || exit $?
+fi
 check_other_vpn
+
+# Restrict the very first connection before starting the API.
+MASTER_IP="${MASTER_IP:-}"
+if [ ! -s "$DEST/data/api_lock.json" ]; then
+  if [ -z "$MASTER_IP" ] && [ -f /opt/hidevp-panel/master/data/panel.db ]; then
+    MASTER_IP=$(curl -4 -fsS --max-time 8 https://api.ipify.org || hostname -I | awk '{print $1}')
+  fi
+  if [ -z "$MASTER_IP" ] && [ -t 0 ]; then
+    read -rp "$(m "Исходящий IPv4 адрес master-панели: " "Master outbound IPv4 address: ")" MASTER_IP
+  fi
+  if [ -z "$MASTER_IP" ]; then
+    echo "$(m "Задайте IPv4 адрес master через MASTER_IP и повторите установку." "Set MASTER_IP to the master IPv4 address and retry.")" >&2
+    exit 1
+  fi
+fi
+if [ -n "$MASTER_IP" ]; then
+  python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$MASTER_IP"
+fi
 
 if [ -x /usr/local/bin/xray ] && [ "${XRAY_REINSTALL:-0}" != 1 ]; then
   echo ">>> $(m "Xray-core уже установлен:" "Xray-core is already installed:") $(/usr/local/bin/xray version 2>/dev/null | head -1 | awk '{print $2}')"
 else
   echo ">>> $(m "Установка Xray-core (официальный скрипт XTLS)" "Installing Xray-core (official XTLS script)")"
-  bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install >/dev/null
+  script=$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)
+  [ -n "$script" ] || { echo "Empty Xray installer" >&2; exit 1; }
+  (umask 022; bash -c "$script" @ install >/dev/null)
 fi
 mkdir -p /etc/systemd/system/xray.service.d
 printf '[Service]\nLogsDirectory=xray\nLogsDirectoryMode=0750\nUMask=0027\n' > /etc/systemd/system/xray.service.d/hidevp-logs.conf
 systemctl daemon-reload
-XUSER=$(systemctl show -p User --value xray 2>/dev/null); [ -n "$XUSER" ] || XUSER=nobody
+XUSER=$(systemctl show -p User --value xray)
+XUSER=${XUSER:-root}
+XGROUP=$(systemctl show -p Group --value xray)
+if [ -z "$XGROUP" ]; then XGROUP=$(id -g "$XUSER"); fi
 mkdir -p /var/log/xray
 touch /var/log/xray/access.log /var/log/xray/error.log
-chown -R "$XUSER": /var/log/xray 2>/dev/null || chown -R nobody /var/log/xray
-chmod 750 /var/log/xray; chmod 640 /var/log/xray/*.log
+chown "$XUSER:$XGROUP" /var/log/xray /var/log/xray/{access,error}.log
+chmod 750 /var/log/xray; chmod 640 /var/log/xray/{access,error}.log
 
 progress 35
 echo ">>> $(m "Включение BBR" "Enabling BBR")"
-grep -q "tcp_congestion_control=bbr" /etc/sysctl.conf || {
+if [ ! -f /etc/sysctl.conf ] || ! grep -q "tcp_congestion_control=bbr" /etc/sysctl.conf; then
   echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
   echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
-}
+fi
 sysctl -p >/dev/null 2>&1 || true
 
 PUBLIC_IP=$(curl -4 -s --max-time 8 https://api.ipify.org || true)
 [ -n "$PUBLIC_IP" ] || PUBLIC_IP=$(hostname -I | awk '{print $1}')
 
 mkdir -p "$DEST/data"
-cp "$SRC/node/agent.py" "$SRC/node/nodectl.py" "$SRC/node/requirements.txt" "$DEST/"
+cp "$SRC/node/agent.py" "$SRC/node/ovpn.py" "$SRC/node/ovpn_verify.py" "$SRC/node/nodectl.py" "$SRC/node/requirements.txt" "$DEST/"
 if [ -d "$SRC/node/mtproto" ]; then
   rm -rf "$DEST/mtproto.new" && cp -r "$SRC/node/mtproto" "$DEST/mtproto.new" && rm -rf "$DEST/mtproto" && mv "$DEST/mtproto.new" "$DEST/mtproto"
   systemctl try-restart hidevp-mtproto >/dev/null 2>&1 || true
@@ -101,14 +133,35 @@ fi
 
 cd "$DEST" && NODE_HOME=$DEST "$DEST/venv/bin/python" nodectl.py init --host "$PUBLIC_IP" --port "$PORT" > /dev/null
 
+if [ -n "$MASTER_IP" ]; then
+  NODE_HOME="$DEST" "$DEST/venv/bin/python" -c 'import agent,sys; agent.update_api_lock(True,[sys.argv[1]])' "$MASTER_IP"
+fi
+
+XDIR=/usr/local/etc/xray
+XCONF=$XDIR/config.json
+mkdir -p "$XDIR"
 if [ "$FIRST" = 1 ]; then
-  cat > /usr/local/etc/xray/config.json <<'EOF'
+  if [ -s "$XCONF" ]; then
+    backup=$(mktemp "$DEST/data/xray-before-install.XXXXXXXX")
+    cat "$XCONF" > "$backup"
+    echo "Xray backup: $backup"
+  fi
+  install -m 600 /dev/null "$XCONF"
+  cat > "$XCONF" <<'EOF'
 {"log":{"loglevel":"warning"},"api":{"tag":"api","services":["StatsService"]},"stats":{},
  "inbounds":[{"tag":"api","listen":"127.0.0.1","port":10085,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1"}}],
  "outbounds":[{"protocol":"freedom","tag":"direct"}],
  "routing":{"rules":[{"type":"field","inboundTag":["api"],"outboundTag":"api"}]}}
 EOF
 fi
+chmod 600 "$XCONF"
+chown "root:$XGROUP" "$XCONF" "$XDIR"
+chmod 750 "$XDIR"
+chmod 640 "$XCONF"
+setpriv --reuid "$XUSER" --regid "$XGROUP" --clear-groups test -r "$XCONF" || {
+  echo "Xray ($XUSER:$XGROUP) cannot read $XCONF" >&2
+  exit 1
+}
 systemctl enable xray >/dev/null 2>&1
 systemctl daemon-reload
 if [ "$FIRST" = 1 ] || ! systemctl is-active --quiet xray; then systemctl restart xray; fi
@@ -122,7 +175,7 @@ Wants=network-online.target
 [Service]
 WorkingDirectory=$DEST
 Environment=NODE_HOME=$DEST
-ExecStart=$DEST/venv/bin/python -m uvicorn agent:app --host 0.0.0.0 --port $PORT --ssl-keyfile $DEST/data/key.pem --ssl-certfile $DEST/data/cert.pem --log-level warning --no-server-header
+ExecStart=$DEST/venv/bin/python -m uvicorn agent:app --host 0.0.0.0 --port $PORT --ssl-keyfile $DEST/data/key.pem --ssl-certfile $DEST/data/cert.pem --log-level warning --no-server-header --no-proxy-headers
 Restart=always
 RestartSec=3
 
@@ -137,7 +190,9 @@ EOF
 chmod +x /usr/local/bin/hidevp-node
 
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
-  ufw allow "$PORT"/tcp >/dev/null
+  if "$DEST/venv/bin/python" -c 'import json,sys; sys.exit(not json.load(open("data/api_lock.json"))["on"])'; then
+    ufw --force delete allow "$PORT"/tcp >/dev/null 2>&1 || true
+  fi
   echo "!!! $(m "ufw включён: не забудьте открыть порты VPN, которые создадите в панели (например: ufw allow 443/tcp)" "ufw is active: remember to open the VPN ports you create in the panel (e.g. ufw allow 443/tcp)")"
 fi
 
@@ -147,6 +202,12 @@ chmod 700 "$DEST/data"; chmod 600 "$DEST/data/node.json" "$DEST/data/key.pem" 2>
 progress 80
 systemctl restart hidevp-node
 sleep 2
+systemctl is-active --quiet hidevp-node || { echo "Check journalctl -u hidevp-node"; exit 1; }
+if ! systemctl is-active --quiet xray ||
+   ! /usr/local/bin/xray api statsquery --server=127.0.0.1:10085 -t 5 >/dev/null; then
+  echo "Xray API unavailable. Check journalctl -u xray" >&2
+  exit 1
+fi
 progress 90
 
 mkdir -p /opt/hidevp-panel; echo "$HV_LANG" > /opt/hidevp-panel/lang
