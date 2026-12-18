@@ -4,7 +4,8 @@ import string
 import sys
 
 from . import core
-from .db import admin_source, ex, get_setting, init_db, q1, set_setting
+from .legacy_http import active_url, supplemental_address
+from .db import admin_source, ex, get_setting, init_db, q1, set_setting, transaction
 
 ALPH = string.ascii_letters + string.digits
 
@@ -82,12 +83,15 @@ def main(argv=None):
     if a.cmd in ("init", "set-url"):
         url = (a.public_url if a.cmd == "init" else a.url).rstrip("/")
         port = a.port if a.cmd == "init" else get_setting("web_port")
-        if not url.startswith("https://") and url != f"http://127.0.0.1:{port}":
+        unchanged = a.cmd == "set-url" and url and url == active_url()
+        if not unchanged and not url.startswith("https://") and url != f"http://127.0.0.1:{port}":
             ap.error("HTTPS required for public URLs")
     if a.cmd == "init":
-        set_setting("web_port", a.port)
-        set_setting("listen_host", a.listen)
-        set_setting("public_url", a.public_url.rstrip("/"))
+        with transaction():
+            set_setting("legacy_http", "0")
+            set_setting("web_port", a.port)
+            set_setting("listen_host", a.listen)
+            set_setting("public_url", url)
         if a.lang in ("ru", "en"):
             set_setting("lang", a.lang)
         if not get_setting("web_path"):
@@ -115,6 +119,10 @@ def main(argv=None):
             return
         if panel_url().startswith("http://127.0.0.1:"):
             port = get_setting("web_port")
+            extra = supplemental_address(int(port))
+            if extra:
+                print(T("Дополнительный адрес из конфигурации: ", "Additional configured address: ")
+                      + f"http://{extra[0]}:{port}/{get_setting('web_path')}/")
             print(f"SSH: ssh -N -L {port}:127.0.0.1:{port} user@server")
         a1 = q1("SELECT username FROM admins")
         print(T("Панель управления: ", "Control panel: ") + panel_url())
@@ -125,11 +133,12 @@ def main(argv=None):
     elif a.cmd == "set-port":
         if not 1 <= a.port <= 65535:
             print("Порт должен быть от 1 до 65535"); return 1
-        old = get_setting("web_port")
-        set_setting("web_port", a.port)
-        pub = get_setting("public_url")
-        if pub.startswith("http://127.0.0.1:") and pub.endswith(":" + old):
-            set_setting("public_url", pub[: -len(old)] + str(a.port))
+        with transaction():
+            old = get_setting("web_port")
+            pub = get_setting("public_url")
+            if active_url() or pub == f"http://127.0.0.1:{old}":
+                set_setting("public_url", pub.rsplit(":", 1)[0] + ":" + str(a.port))
+            set_setting("web_port", a.port)
         print(T("Порт изменён. Адрес панели: ", "Port changed. Panel URL: ") + panel_url())
     elif a.cmd == "set-path":
         path = a.path.strip("/ ") or rnd(14)
@@ -183,7 +192,11 @@ def main(argv=None):
                      ("title", get_setting("panel_title")), ("lang", get_setting("lang", "ru"))):
             print(f"{k}={v}")
     elif a.cmd == "set-url":
-        set_setting("public_url", a.url.rstrip("/"))
+        with transaction():
+            if not unchanged and get_setting("legacy_http") == "1":
+                set_setting("legacy_http", "0")
+                set_setting("listen_host", "127.0.0.1")
+            set_setting("public_url", url)
         print("Публичный адрес: " + a.url)
 
 

@@ -204,7 +204,11 @@ Choose **"Install the master panel"** in the menu (or "Install both on this serv
 
 At the end the admin panel address, login and password are shown — save them.
 
-Upgrading from 1.7.4 without a domain binds HTTP to 127.0.0.1. Use SSH port forwarding. For HTTPS without an allowlist, upgrade over SSH. The installer uses ADMIN_IP or the SSH client address. If neither is available, unattended upgrades stop before replacing files. Existing access rules are preserved. Run hidevp-panel admin-access to check them. Use hidevp-panel admin-allow 192.0.2.10 with your own IP or hidevp-panel admin-allow local for local access only. Check access before ending your SSH session.
+**Upgrading an existing IP address and port.** Upgrade directly from 1.7.4 to 2.0.3. If the panel still serves its original HTTP address, use the same bookmark after the restart. The installer checks the saved IPv4 address, port and listener before migration, then checks the login page. Existing sessions, user pages and subscription URLs are kept. HTTP does not encrypt passwords, cookies or subscription tokens. Use HTTPS for public access.
+
+New installations without a domain and existing local-only installations stay local. If 2.0.1 or 2.0.2 already closed the old public listener, this release does not reopen it automatically. Run `hidevp-panel info` on the server and use its SSH tunnel instructions to sign in. The separate admin listener configured with `HIDEVP_ADMIN_HTTP` remains admin-only.
+
+For HTTPS without an allowlist, upgrade over SSH. The installer uses ADMIN_IP or the SSH client address. If neither is available, unattended upgrades stop before replacing files. Existing access rules are preserved. Run hidevp-panel admin-access to check them. Use hidevp-panel admin-allow 192.0.2.10 with your own IP or hidevp-panel admin-allow local for local access only. Check access before ending your SSH session.
 
 ### 3. Work panels (nodes)
 

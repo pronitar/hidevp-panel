@@ -1,7 +1,12 @@
+import ipaddress
+import os
+import socket
+
 import uvicorn
 
 from .db import get_setting, init_db, set_setting
 from .payments import warn_unrecorded_orders
+from .legacy_http import active_url
 
 
 def local_listener():
@@ -16,16 +21,52 @@ def local_listener():
     return port
 
 
+def admin_http_address(port):
+    value = os.environ.get("HIDEVP_ADMIN_HTTP", "")
+    if not value:
+        return None
+    try:
+        host, number = value.split(":")
+        ip = ipaddress.IPv4Address(host)
+        if (number == str(port) and 0 < port <= 65535 and not ip.is_loopback
+                and not ip.is_multicast and not ip.is_reserved and ip.packed[0] != 0):
+            return host, port
+    except ValueError:
+        pass
+    print("Invalid HIDEVP_ADMIN_HTTP. Keeping local access only.", flush=True)
+    return None
+
+
 def main():
     init_db()
     if get_setting("admin_allow") == "local":
         print("Local admin access only. To allow your IP over HTTPS, run "
               "hidevp-panel admin-allow IP from the server console.", flush=True)
     warn_unrecorded_orders()
-    uvicorn.run("app.main:build_app", factory=True,
-                host="127.0.0.1", port=local_listener(), access_log=False,
-                proxy_headers=True, forwarded_allow_ips="127.0.0.1", log_level="warning",
-                server_header=False)
+    legacy = active_url()
+    port = int(get_setting("web_port")) if legacy else local_listener()
+    address = None if legacy or get_setting("public_url").startswith("https://") else admin_http_address(port)
+    options = dict(factory=True, host="127.0.0.1", port=port, access_log=False,
+                   proxy_headers=True, forwarded_allow_ips="127.0.0.1", log_level="warning",
+                   server_header=False)
+    if legacy:
+        # Keep the original IPv4 binding behind NAT. Never trust a proxy on this listener.
+        options.update(host="0.0.0.0", proxy_headers=False)
+        return uvicorn.run("app.main:build_app", **options)
+    if not address:
+        return uvicorn.run("app.main:build_app", **options)
+
+    from .main import build_app
+    with socket.create_server(("127.0.0.1", port)) as local:
+        try:
+            external = socket.create_server(address)
+        except OSError:
+            print("Cannot bind HIDEVP_ADMIN_HTTP. Keeping local access only.", flush=True)
+            config = uvicorn.Config(build_app, **options)
+            return uvicorn.Server(config).run(sockets=[local])
+        with external:
+            config = uvicorn.Config(lambda: build_app(admin_http=address), **options)
+            return uvicorn.Server(config).run(sockets=[local, external])
 
 
 if __name__ == "__main__":

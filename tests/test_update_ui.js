@@ -13,7 +13,7 @@ function section(from, to) {
 }
 const code = new vm.Script(section("const EN = ", "const SKIP = ") +
   section("function publicHttp()", "function upPct(") + section("function logPct(", "function updateNode("));
-const version = "2.0.2";
+const version = "2.0.3";
 const started = {started: true, version};
 const done = {running: version, installed: version, log: "@@P node 100\n@@P master 100\n__HV_DONE__ 0"};
 async function scenario(replies, {lang = "ru", origin = "http://192.0.2.1", post = started} = {}) {
@@ -55,7 +55,8 @@ async function scenario(replies, {lang = "ru", origin = "http://192.0.2.1", post
   const waiting = {...done, log: "@@P master 100"};
   const recovered = await scenario(["offline", 502, waiting, done]);
   assert(recovered.ok && recovered.gets === 4);
-  assert.match(recovered.intro, /SSH-туннель/);
+  assert.match(recovered.intro, /без шифрования/);
+  assert.match((await scenario([done], {lang: "en"})).intro, /without encryption/);
   assert.match(recovered.hints[1], /hidevp-panel info/);
   for (const origin of ["http://localhost", "http://127.0.0.1", "http://[::1]", "https://example.org"]) {
     assert.doesNotMatch((await scenario([done], {origin})).intro, /SSH/);
