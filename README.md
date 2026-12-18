@@ -173,7 +173,7 @@ Step-by-step instructions are in the admin panel: "Documentation" → "Camouflag
   - node servers in the countries you need.
 - Nodes need access to github.com: Xray-core is installed from there.
 - A Telegram bot (created with @BotFather).
-- Public subscriptions and user pages require a domain with HTTPS. Without a domain, use local access through SSH.
+- New installations can use a domain for public subscriptions and user pages. Existing direct IPv4 installations also support HTTPS on their original port.
 
 ## Installation
 
@@ -204,9 +204,18 @@ Choose **"Install the master panel"** in the menu (or "Install both on this serv
 
 At the end the admin panel address, login and password are shown — save them.
 
-**Upgrading an existing IP address and port.** Upgrade directly from 1.7.4 to 2.0.3. If the panel still serves its original HTTP address, use the same bookmark after the restart. The installer checks the saved IPv4 address, port and listener before migration, then checks the login page. Existing sessions, user pages and subscription URLs are kept. HTTP does not encrypt passwords, cookies or subscription tokens. Use HTTPS for public access.
+**Upgrading an existing IP address and port.** Upgrade directly from 1.7.4 or 2.0.3 to 2.0.4. If the panel already opens at a direct HTTP address, keep your bookmark. The update preserves the IPv4 address, port, path and access mode. The update itself does not request a certificate or require a VPN.
 
-New installations without a domain and existing local-only installations stay local. If 2.0.1 or 2.0.2 already closed the old public listener, this release does not reopen it automatically. Run `hidevp-panel info` on the server and use its SSH tunnel instructions to sign in. The separate admin listener configured with `HIDEVP_ADMIN_HTTP` remains admin-only.
+#### Enable HTTPS for an IP address
+
+1. Open the panel at its current public IPv4 address. Go to **Settings → Panel access by IP** and choose **Enable HTTPS**. This requires Python 3.10 or later with venv and outbound access to PyPI and Let’s Encrypt.
+2. Allow inbound TCP port 80 from the internet for both issuance and renewal. If the panel runs on port 80 it serves the challenge directly. Otherwise Certbot needs port 80 free during validation. No other services are stopped and no firewall rules are changed for this check.
+3. Review the [Let’s Encrypt terms](https://letsencrypt.org/repository/) and confirm that the IP can be recorded in public certificate transparency logs. Choose **Get certificate**. The panel installs Certbot in a separate environment and tests the certificate on the original port. If issuance or verification fails, HTTP stays available.
+4. Follow the HTTPS link and sign in again. The old bookmark redirects to HTTPS on the same port and path. Bookmark the new URL so the first request also uses an encrypted connection. HTTP exposes passwords and session data in transit.
+
+The master service checks hourly and renews the certificate when 72 hours or less remain. If renewal fails, the current certificate stays in place and the panel retries. Expiry never triggers a silent downgrade. Check port 80 and the status in Settings over a local connection. Switching back to HTTP requires confirmation and your current password. For emergency recovery over SSH, `hidevp-panel ip-http --confirm && systemctl restart hidevp-panel` disables encryption, retains access rules and ends administrator sessions.
+
+New installations without a domain and existing local-only installations stay local. Run `hidevp-panel info` for SSH tunnel instructions. An additional `HIDEVP_ADMIN_HTTP` listener remains admin-only. Existing domain certificates are still managed by the web server.
 
 For HTTPS without an allowlist, upgrade over SSH. The installer uses ADMIN_IP or the SSH client address. If neither is available, unattended upgrades stop before replacing files. Existing access rules are preserved. Run hidevp-panel admin-access to check them. Use hidevp-panel admin-allow 192.0.2.10 with your own IP or hidevp-panel admin-allow local for local access only. Check access before ending your SSH session.
 

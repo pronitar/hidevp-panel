@@ -27,6 +27,7 @@ from .bot import manager as bot
 from .db import DEFAULT_SETTINGS, ex, get_setting, init_db, prices, q, q1, set_setting, transaction, telegram_enabled
 from .events import request_sync
 from .legacy_http import active_url
+from . import ip_https
 from .sync import node_lock, lock_status, LAST_RUN, _agent_ok, active_users, push_state, sync_loop
 
 log = logging.getLogger("panel")
@@ -61,8 +62,12 @@ def _sess(tok: str) -> str:
     return hashlib.sha256(("hv-session:" + tok).encode()).hexdigest()
 
 
+def _cookie_name(request, name):
+    return "__Secure-" + name if getattr(request, "scope", {}).get("ip_tls") else name
+
+
 def current_admin(request: Request):
-    tok = request.cookies.get(COOKIE)
+    tok = request.cookies.get(_cookie_name(request, COOKIE))
     if not tok:
         return None
     s = q1("SELECT * FROM sessions WHERE token=?", (_sess(tok),))
@@ -127,15 +132,15 @@ async def login(request: Request):
     ex("INSERT INTO sessions(token,admin_id,created) VALUES(?,?,?)", (_sess(tok), a["id"], now))
     ex("DELETE FROM sessions WHERE created<?", (now - SESSION_TTL,))
     resp = ok()
-    resp.set_cookie(COOKIE, tok, max_age=int(SESSION_TTL), httponly=True, samesite="strict",
+    resp.set_cookie(_cookie_name(request, COOKIE), tok, max_age=int(SESSION_TTL), httponly=True, samesite="strict",
                     path=request.app.state.base + "/", secure=request.url.scheme == "https")
     return resp
 
 
 async def logout(request: Request):
-    ex("DELETE FROM sessions WHERE token=?", (_sess(request.cookies.get(COOKIE, "")),))
+    ex("DELETE FROM sessions WHERE token=?", (_sess(request.cookies.get(_cookie_name(request, COOKIE), "")),))
     resp = ok()
-    resp.delete_cookie(COOKIE, path=request.app.state.base + "/")
+    resp.delete_cookie(_cookie_name(request, COOKIE), path=request.app.state.base + "/", secure=bool(request.scope.get("ip_tls")))
     return resp
 
 
@@ -162,7 +167,8 @@ async def change_admin(request: Request):
     ex("UPDATE admins SET username=?, pass_hash=? WHERE id=?",
        (username, core.hash_password(pw) if pw else full["pass_hash"], a["id"]))
     if pw:
-        ex("DELETE FROM sessions WHERE admin_id=? AND token!=?", (a["id"], request.cookies.get(COOKIE, "")))
+        token = request.cookies.get(_cookie_name(request, COOKIE), "")
+        ex("DELETE FROM sessions WHERE admin_id=? AND token!=?", (a["id"], _sess(token)))
     return ok()
 
 
@@ -1360,6 +1366,11 @@ async def update_state(request: Request):
 
 async def update_master(request: Request):
     d = await body(request)
+    manager = ip_https.manager()
+    if manager and manager.busy:
+        raise ApiError("Дождитесь завершения текущей операции", 409)
+    if manager and manager.active and d.get("rollback") and update.vt(str(d.get("version") or "")) < (2, 0, 4):
+        raise ApiError("Перед откатом на старую версию отключите HTTPS по IP", 409)
     if d.get("rollback") and any(openvpn.node_busy(n["id"]) for n in q("SELECT id FROM nodes")):
         raise ApiError("Откат требует предварительного удаления сетей OpenVPN", 409)
     try:
@@ -1610,6 +1621,53 @@ def app_headers(u: dict) -> dict:
     return h
 
 
+async def ip_access(request: Request):
+    """No client-supplied host, port, ACME server, command or filesystem path."""
+    manager = ip_https.manager() if request.app.state.ip_listener else None
+    local = (request.scope.get("server") or ("",))[0] == "127.0.0.1"
+    if manager is None:
+        domain = get_setting("public_url").startswith("https://")
+        state = dict(supported=False, reason="domain" if domain else "local", ip="", port=0,
+                     mode="https" if domain else "http", busy=False, renewing=False, expires_at=0, error="")
+    else:
+        state = manager.status(local)
+    if request.method == "POST":
+        if not manager or not state["supported"] or not manager.current():
+            raise ApiError("Войдите напрямую по публичному IPv4 панели", 403)
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise ApiError("Требуется JSON")
+        d = await body(request)
+        actor = current_admin(request)
+        if not actor:
+            raise ApiError("Требуется вход", 401)
+        if manager.busy or update.state()["updating"]:
+            raise ApiError("Дождитесь завершения текущей операции", 409)
+        if d.get("mode") == "https" and not manager.active:
+            if d.get("agree") is not True:
+                raise ApiError("Подтвердите условия выпуска сертификата")
+            if not manager.begin():
+                raise ApiError("Повторите попытку через минуту", 429)
+        elif d.get("mode") == "http" and manager.active:
+            if not request.scope.get("ip_tls") or d.get("confirm") is not True:
+                raise ApiError("Подтвердите переход на HTTP", 403)
+            admin_id = actor["id"]
+            key = "https:" + str(admin_id)
+            now = time.time()
+            FAILS[key] = [t for t in FAILS.get(key, []) if now - t < 600]
+            if len(FAILS[key]) >= 5:
+                raise ApiError("Слишком много попыток. Подождите 10 минут.", 429)
+            admin = q1("SELECT pass_hash FROM admins WHERE id=?", (admin_id,))
+            if not core.check_password(str(d.get("password", "")), admin["pass_hash"]):
+                FAILS[key].append(now)
+                raise ApiError("Текущий пароль неверен", 403)
+            FAILS.pop(key, None)
+            manager.disable()
+        else:
+            raise ApiError("Проверьте выбранный протокол", 409)
+        state = manager.status()
+    return JSONResponse(state, headers={"cache-control": "no-store"})
+
+
 async def settings(request: Request):
     if request.method == "PUT":
         d = await body(request)
@@ -1631,6 +1689,11 @@ async def settings(request: Request):
                 v = str(d[k]).strip()
                 if k == "public_url":
                     v = v.rstrip("/")
+                    manager = ip_https.manager()
+                    if manager and (manager.active or manager.busy):
+                        if v in (core.public_url(), get_setting("public_url").rstrip("/")):
+                            continue
+                        raise ApiError("Измените адрес через SSH", 409)
                     if v and not v.startswith("https://") and v not in (active_url(), "http://127.0.0.1:" + get_setting("web_port")):
                         raise ApiError("Для публичного адреса требуется HTTPS")
                 if k.startswith("app_"):
@@ -1696,6 +1759,7 @@ async def settings(request: Request):
             except asyncio.TimeoutError:
                 bot.error = "Подключение к Telegram занимает слишком долго — проверьте способ подключения"
     out = {k: get_setting(k) for k in SETTING_KEYS}
+    out["public_url"] = core.public_url()
     out["prices"] = {str(k): v for k, v in prices().items()}
     out["bot"] = bot_status()
     out["nodes"] = [{"id": n["id"], "name": n["name"], "flag": core.flag(n["country_code"]), "country_code": n["country_code"],
@@ -1757,7 +1821,7 @@ async def user_page(request: Request):
         "ref": ({"link": growth.ref_link(bot.username, u), **growth.ref_stats(u["id"]),
                  "days_bonus": growth._int("ref_days", 7)} if bot.sales_enabled() and get_setting("ref_on", "0") == "1" and bot.username else None),
         "sub_url": core.sub_url(u), "happ": core.happ_link(u), "incy": core.incy_link(u), "qr": qr.svg(core.sub_url(u)),
-        "logged_in": request.cookies.get(USER_COOKIE) == u["token"],
+        "logged_in": request.cookies.get(_cookie_name(request, USER_COOKIE)) == u["token"],
         "servers": [{"name": core.render_name(r["name"], u, r["n_name"] or ""), "flag": core.flag(r["n_cc"]),
                      "cc": (r["n_cc"] or "").lower() if re.fullmatch(r"[A-Za-z]{2}", r["n_cc"] or "") else ""}
                     for r in core._vpn_rows()],
@@ -1998,7 +2062,7 @@ async def cabinet(request: Request):
 
 
 def cabinet_page(request: Request):
-    tok = request.cookies.get(USER_COOKIE)
+    tok = request.cookies.get(_cookie_name(request, USER_COOKIE))
     if tok and find_user_by_token(tok):
         return RedirectResponse(f"/u/{tok}", status_code=302)
     data = {"title": get_setting("panel_title", "VPN"), "bot": bot_link(), "support": public_support(),
@@ -2074,14 +2138,14 @@ async def auth_verify(request: Request):
     if not u:
         raise ApiError("Пользователь не найден")
     resp = ok({"redirect": f"/u/{u['token']}"})
-    resp.set_cookie(USER_COOKIE, u["token"], max_age=180 * 86400, httponly=True, samesite="lax",
+    resp.set_cookie(_cookie_name(request, USER_COOKIE), u["token"], max_age=180 * 86400, httponly=True, samesite="lax",
                     path="/", secure=request.url.scheme == "https")
     return resp
 
 
 async def user_logout(request: Request):
     resp = RedirectResponse("/" + get_setting("cabinet_path") if core.stub_on() else "/", status_code=302)
-    resp.delete_cookie(USER_COOKIE, path="/")
+    resp.delete_cookie(_cookie_name(request, USER_COOKIE), path="/", secure=bool(request.scope.get("ip_tls")))
     return resp
 
 
@@ -2134,12 +2198,12 @@ class SecurityMiddleware:
         local = peer in ("127.0.0.1", "::1")
         if (direct or legacy) and any(k in ("forwarded", "x-real-ip") or k.startswith("x-forwarded-") for k in headers):
             return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
+        redirect_host = None
+        ip_listener = getattr(state, "ip_listener", False)
         if direct or (legacy and not (local and server and server[0] == "127.0.0.1")):
             if direct:
                 host = f"{address[0]}:{address[1]}"
-                if (get_setting("public_url").startswith("https://") or
-                        not (path in (base, base + "/") or path.startswith(base + "/api/")
-                             or re.fullmatch(r"/assets/flags/[a-z]{2}\.svg", path))):
+                if get_setting("public_url").startswith("https://"):
                     return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
             else:
                 # The actual destination can be a private IPv4 behind NAT.
@@ -2149,18 +2213,50 @@ class SecurityMiddleware:
                     return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
             hosts = [v for k, v in scope["headers"] if k.lower() == b"host"]
             origins = [v for k, v in scope["headers"] if k.lower() == b"origin"]
-            # Browsers omit the default HTTP port when serializing Host and Origin.
+            scheme = scope.get("scheme")
+            tls = scheme == "https"
+            # Browsers omit the default port when serializing Host and Origin.
             names = {host.encode()}
-            if host.endswith(":80"):
-                names.add(host[:-3].encode())
-            if (scope.get("scheme") != "http" or len(hosts) != 1 or hosts[0] not in names
+            if host.endswith(":443" if tls else ":80"):
+                names.add(host.rsplit(":", 1)[0].encode())
+            if (scheme not in ("http", "https") or len(hosts) != 1 or hosts[0] not in names
                     or (scope["method"] not in ("GET", "HEAD", "OPTIONS") and origins
-                        and (len(origins) != 1 or origins[0] not in {b"http://" + name for name in names}))):
+                        and (len(origins) != 1 or origins[0] not in {scheme.encode() + b"://" + name for name in names}))):
                 return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
+            if ip_listener and not tls and server[1] == 80 and scope["method"] == "GET":
+                token = re.fullmatch(r"/\.well-known/acme-challenge/([A-Za-z0-9_-]{1,256})", path)
+                if token:
+                    from .ip_cert import challenge
+                    content = challenge(token[1])
+                    return await PlainTextResponse(content or b"", status_code=200 if content else 404,
+                                                   headers={"Cache-Control": "no-store"})(scope, receive, send)
+            if direct and not (path in (base, base + "/") or path.startswith(base + "/api/")
+                               or re.fullmatch(r"/assets/flags/[a-z]{2}\.svg", path)):
+                return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
+            if ip_listener:
+                if ip_https.enabled():
+                    if tls:
+                        scope["ip_tls"] = True
+                    else:
+                        redirect_host = host
+            if tls and not scope.get("ip_tls"):
+                return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
+        elif ip_listener and scope.get("scheme") != "http":
+            return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
         elif scope.get("scheme") == "http" and not local:
             return await JSONResponse({"error": "HTTPS required"}, status_code=403)(scope, receive, send)
         if (direct or path == base or path.startswith(base + "/")) and not admin_allowed(peer):
             return await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
+        if redirect_host:
+            if scope["method"] not in ("GET", "HEAD"):
+                return await JSONResponse({"error": "HTTPS required"}, status_code=403)(scope, receive, send)
+            from urllib.parse import quote_from_bytes
+            raw = scope.get("raw_path") or path.encode()
+            target = "https://" + redirect_host + "/" + quote_from_bytes(raw[1:], safe="/%:@!$&'()*+,;=-._~")
+            if scope.get("query_string"):
+                target += "?" + quote_from_bytes(scope["query_string"], safe="/?%:@!$&'()*+,;=-._~")
+            return await RedirectResponse(target, status_code=307, headers={
+                "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})(scope, receive, send)
         if scope["method"] not in ("GET", "HEAD", "OPTIONS") and "/api/" in path:
             origin = headers.get("origin", "")
             if origin and origin != "null":
@@ -2197,7 +2293,15 @@ class SecurityMiddleware:
                 extra = {b"x-content-type-options": b"nosniff", b"x-frame-options": b"DENY",
                          b"referrer-policy": b"no-referrer", b"content-security-policy": CSP.encode(),
                          b"permissions-policy": b"camera=(), microphone=(), geolocation=()"}
-                if https:
+                if scope.get("ip_tls"):
+                    cookies = Request(scope).cookies
+                    expired = PlainTextResponse()
+                    if COOKIE in cookies:
+                        expired.delete_cookie(COOKIE, path=base + "/")
+                    if USER_COOKIE in cookies:
+                        expired.delete_cookie(USER_COOKIE, path="/")
+                    h.extend((k, v) for k, v in expired.raw_headers if k == b"set-cookie")
+                elif https:
                     extra[b"strict-transport-security"] = b"max-age=15552000"
                 h += [(k, v) for k, v in extra.items() if k not in have]
                 message["headers"] = h
@@ -2212,7 +2316,7 @@ def _prune(d: dict, window: int):
             d.pop(k, None)
 
 
-def build_app(admin_http=None) -> Starlette:
+def build_app(admin_http=None, ip_listener=False) -> Starlette:
     init_db()
     base = "/" + get_setting("web_path").strip("/")
 
@@ -2229,6 +2333,7 @@ def build_app(admin_http=None) -> Starlette:
         Route(base + "/api/logout", api(logout, auth=False), methods=["POST"]),
         Route(base + "/api/me", api(me, auth=False)),
         Route(base + "/api/admin", api(change_admin), methods=["POST"]),
+        Route(base + "/api/ip-https", api(ip_access), methods=["GET", "POST"]),
         Route(base + "/api/overview", api(overview)),
         Route(base + "/api/nodes", api(nodes_list)),
         Route(base + "/api/nodes", api(nodes_add), methods=["POST"]),
@@ -2298,6 +2403,8 @@ def build_app(admin_http=None) -> Starlette:
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
+        if ip_listener:
+            ip_https.start(app.state)
         bot_task = asyncio.create_task(bot.start())
         task = asyncio.create_task(sync_loop())
         upd_task = asyncio.create_task(update.loop(notify_update))
@@ -2307,6 +2414,8 @@ def build_app(admin_http=None) -> Starlette:
         extra = [asyncio.create_task(payments.ext_loop(bot.on_ext_paid)), asyncio.create_task(growth.loop(bot)),
                  asyncio.create_task(scan.loop(bot))]
         yield
+        if ip_listener:
+            await ip_https.stop()
         for x in extra:
             x.cancel()
         task.cancel()
@@ -2321,6 +2430,7 @@ def build_app(admin_http=None) -> Starlette:
     app = Starlette(routes=routes, lifespan=lifespan, middleware=[Middleware(SecurityMiddleware)],
                     exception_handlers={404: not_found_handler, 405: not_found_handler})
     app.state.base = base
+    app.state.ip_listener = ip_listener
     app.state.admin_http = admin_http
     app.state.legacy_url = active_url() if not admin_http else ""
     return app

@@ -15,7 +15,7 @@ def rnd(n: int, alphabet=ALPH) -> str:
 
 
 def panel_url() -> str:
-    pub = get_setting("public_url").rstrip("/")
+    pub = core.public_url()
     return f"{pub}/{get_setting('web_path')}/"
 
 
@@ -55,6 +55,7 @@ def main(argv=None):
     sl = sub.add_parser("set-lang")
     sl.add_argument("lang", choices=["ru", "en"])
     sub.add_parser("info")
+    sub.add_parser("ip-http").add_argument("--confirm", action="store_true", required=True)
     sub.add_parser("admin-access")
     sub.add_parser("admin-allow").add_argument("networks", nargs="+")
     sub.add_parser("reset-admin")
@@ -89,6 +90,7 @@ def main(argv=None):
     if a.cmd == "init":
         with transaction():
             set_setting("legacy_http", "0")
+            set_setting("ip_https", "")
             set_setting("web_port", a.port)
             set_setting("listen_host", a.listen)
             set_setting("public_url", url)
@@ -100,6 +102,13 @@ def main(argv=None):
             print(T("Панель уже инициализирована. Адрес: ", "Panel already initialized. URL: ") + panel_url())
             return
         print_creds(*new_admin())
+    elif a.cmd == "ip-http":
+        if not get_setting("ip_https"):
+            ap.error("IP HTTPS is not active")
+        from .ip_https import _set_mode
+        _set_mode("")
+        print(T("Выбран HTTP без шифрования. Выполните systemctl restart hidevp-panel",
+                "Unencrypted HTTP selected. Run systemctl restart hidevp-panel"))
     elif a.cmd == "admin-allow":
         import ipaddress
         if a.networks in (["local"], ["public"]):
@@ -121,8 +130,9 @@ def main(argv=None):
             port = get_setting("web_port")
             extra = supplemental_address(int(port))
             if extra:
+                scheme = "https" if extra[0] == get_setting("ip_https") else "http"
                 print(T("Дополнительный адрес из конфигурации: ", "Additional configured address: ")
-                      + f"http://{extra[0]}:{port}/{get_setting('web_path')}/")
+                      + f"{scheme}://{extra[0]}:{port}/{get_setting('web_path')}/")
             print(f"SSH: ssh -N -L {port}:127.0.0.1:{port} user@server")
         a1 = q1("SELECT username FROM admins")
         print(T("Панель управления: ", "Control panel: ") + panel_url())
@@ -193,6 +203,8 @@ def main(argv=None):
             print(f"{k}={v}")
     elif a.cmd == "set-url":
         with transaction():
+            if not unchanged:
+                set_setting("ip_https", "")
             if not unchanged and get_setting("legacy_http") == "1":
                 set_setting("legacy_http", "0")
                 set_setting("listen_host", "127.0.0.1")

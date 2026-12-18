@@ -7,6 +7,7 @@ import uvicorn
 from .db import get_setting, init_db, set_setting
 from .payments import warn_unrecorded_orders
 from .legacy_http import active_url
+from .ip_listener import HeaderProtocol, IpServer
 
 
 def local_listener():
@@ -49,14 +50,17 @@ def main():
     options = dict(factory=True, host="127.0.0.1", port=port, access_log=False,
                    proxy_headers=True, forwarded_allow_ips="127.0.0.1", log_level="warning",
                    server_header=False)
-    if legacy:
-        # Keep the original IPv4 binding behind NAT. Never trust a proxy on this listener.
-        options.update(host="0.0.0.0", proxy_headers=False)
-        return uvicorn.run("app.main:build_app", **options)
-    if not address:
+    if not legacy and not address:
         return uvicorn.run("app.main:build_app", **options)
 
     from .main import build_app
+    options.update(loop="asyncio", http=HeaderProtocol, ws="none", proxy_headers=False)
+    if legacy:
+        options.update(host="0.0.0.0")
+        config = uvicorn.Config(lambda: build_app(ip_listener=True), **options)
+        with socket.create_server(("0.0.0.0", port)) as listener:
+            return IpServer(config).run(sockets=[listener])
+
     with socket.create_server(("127.0.0.1", port)) as local:
         try:
             external = socket.create_server(address)
@@ -65,8 +69,8 @@ def main():
             config = uvicorn.Config(build_app, **options)
             return uvicorn.Server(config).run(sockets=[local])
         with external:
-            config = uvicorn.Config(lambda: build_app(admin_http=address), **options)
-            return uvicorn.Server(config).run(sockets=[local, external])
+            config = uvicorn.Config(lambda: build_app(admin_http=address, ip_listener=True), **options)
+            return IpServer(config).run(sockets=[local, external])
 
 
 if __name__ == "__main__":

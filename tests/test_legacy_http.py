@@ -51,9 +51,11 @@ class LegacyHTTPTest(DatabaseTest):
     def test_listener_requires_confirmation(self):
         with patch.object(run.uvicorn, "run") as serve, patch.object(run, "warn_unrecorded_orders"), \
                 patch.dict(os.environ, HIDEVP_ADMIN_HTTP=""), redirect_stdout(StringIO()):
-            run.main()
-            self.assertEqual(serve.call_args.kwargs["host"], "0.0.0.0")
-            self.assertFalse(serve.call_args.kwargs["proxy_headers"])
+            with patch.object(run, "IpServer") as server, patch.object(run.socket, "create_server") as bind:
+                run.main()
+                bind.assert_called_once_with(("0.0.0.0", SERVER[1]))
+                self.assertFalse(server.call_args.args[0].proxy_headers)
+                server.return_value.run.assert_called_once()
             self.assertEqual(cli.panel_url(), URL + "/previous/")
             db.set_setting("legacy_http", "0")
             run.main()

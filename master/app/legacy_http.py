@@ -4,6 +4,8 @@ import ipaddress
 import os
 import re
 import sqlite3
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -13,7 +15,7 @@ from pathlib import Path
 from . import db
 
 MOBILE_CONF = Path("/etc/systemd/system/hidevp-panel.service.d/80-mobile.conf")
-_FIELDS = ("listen_host", "public_url", "web_port", "web_path", "admin_allow", "legacy_http")
+_FIELDS = ("listen_host", "public_url", "web_port", "web_path", "admin_allow", "legacy_http", "ip_https")
 
 
 def ipv4(value):
@@ -53,7 +55,7 @@ def supplemental_address(port):
 
 
 def _settings(c):
-    return dict(c.execute("SELECT key,value FROM settings WHERE key IN (?,?,?,?,?,?)", _FIELDS))
+    return dict(c.execute("SELECT key,value FROM settings WHERE key IN (?,?,?,?,?,?,?)", _FIELDS))
 
 
 def prepare(write=False):
@@ -89,7 +91,7 @@ def prepare(write=False):
         return "legacy"
 
 
-def _probe(addr, port, authority, path, restricted):
+def _probe(addr, port, authority, path, restricted, tls=False):
     """Probe only a local listening socket. Never send the admin route to the advertised public IP."""
     result = subprocess.run(["ss", "-4", "-ltnH", f"sport = :{port}"], capture_output=True,
                             text=True, timeout=3, check=True)
@@ -97,9 +99,15 @@ def _probe(addr, port, authority, path, restricted):
     if f"{addr}:{port}" not in listeners:
         return False
     local = "127.0.0.1" if addr == "0.0.0.0" else addr
+    if tls:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            with ssl.create_default_context().wrap_socket(sock, server_hostname=authority.split(":")[0]):
+                pass
     with closing(http.client.HTTPConnection(local, port, timeout=3)) as c:
         c.request("GET", "/" + path + "/", headers={"Host": authority})
         r = c.getresponse()
+        if tls and addr != "0.0.0.0" and r.status == 307:
+            return r.getheader("Location") == f"https://{authority}/{path}/"
         if restricted and r.status == 403:
             return True
         if r.status != 200 or b'autocomplete="current-password"' not in r.read(2_000_000):
@@ -127,9 +135,14 @@ def verify():
         addr, authority = extra[0], f"{extra[0]}:{port}"
     else:
         return
-    for _ in range(12):
+    tls = settings.get("ip_https") == authority.split(":")[0]
+    # On a cold start an expired IP certificate may need a fresh ACME challenge.
+    deadline = time.monotonic() + (90 if tls else 12)
+    for _ in range(180 if tls else 12):
+        if time.monotonic() >= deadline:
+            break
         try:
-            if _probe(addr, port, authority, settings["web_path"], settings.get("admin_allow") != "public"):
+            if _probe(addr, port, authority, settings["web_path"], settings.get("admin_allow") != "public", tls):
                 return
         except (OSError, http.client.HTTPException, subprocess.SubprocessError):
             pass

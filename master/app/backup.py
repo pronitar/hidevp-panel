@@ -15,7 +15,7 @@ from .db import DATA, DB_PATH, SCHEMA, MIGRATIONS, conn, get_setting, migrate_us
 BACKUP_DIR = DATA / "backups"
 KEEP_AUTO = 10
 PERIODS = {"day": 86400, "week": 7 * 86400, "month": 30 * 86400}
-ACCESS_SETTINGS = ("web_port", "web_path", "listen_host", "public_url", "admin_allow", "legacy_http")
+ACCESS_SETTINGS = ("web_port", "web_path", "listen_host", "public_url", "admin_allow", "legacy_http", "ip_https")
 MAX_SIZE = 100 * 1024 * 1024
 PARTS = {
     "users": ("users", "devices"),
@@ -281,7 +281,7 @@ def restore(data: bytes, mode: str) -> dict:
             from .core import login_codes
             login_codes.clear()
         for k, v in keep_settings.items():
-            if v or k == "admin_allow":
+            if v or k in ("admin_allow", "ip_https"):
                 dst.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
     return {"mode": mode, "parts": list(parts), "stats": stats, "auto_backup": before.name, "from_version": meta.get("version", "?"),
             "from_created": meta.get("created", 0)}
