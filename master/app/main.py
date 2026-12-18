@@ -1370,7 +1370,7 @@ async def update_master(request: Request):
 
 
 async def update_log(request: Request):
-    return ok({"log": update.read_log(), **update.state()})
+    return JSONResponse({"log": update.read_log(), **update.state()}, headers={"cache-control": "no-store"})
 
 
 async def node_update(request: Request):
@@ -1451,7 +1451,9 @@ async def node_update_log(request: Request):
         raise ApiError("Сервер не найден", 404)
     try:
         r = await nodes.call(n, "GET", "/api/update-log", timeout=8)
-        return ok({"log": (r or {}).get("log", ""), "version": (r or {}).get("version", ""), "reachable": True})
+        return JSONResponse({"log": update.progress_log((r or {}).get("log", "")),
+                             "version": (r or {}).get("version", ""), "reachable": True},
+                            headers={"cache-control": "no-store"})
     except nodes.NodeError as e:
         return ok({"log": "", "version": "", "reachable": False, "error": str(e)})
 

@@ -25,6 +25,10 @@ free_port() { local p; while :; do p=$(shuf -i 20000-60000 -n 1); port_busy "$p"
 
 progress() { if [ -n "${HV_PROGRESS:-}" ]; then echo "@@P master $1"; fi; }
 need_pkgs() { local p; for p in "$@"; do dpkg -s "$p" >/dev/null 2>&1 || return 0; done; return 1; }
+# Upgrade logs created by older releases may contain connection details.
+for update_log in /var/log/hidevp-update.log /var/log/hidevp-node-update.log; do
+  if [ -f "$update_log" ] && [ ! -L "$update_log" ]; then chmod 600 "$update_log"; fi
+done
 progress 5
 say "$(m "Установка пакетов" "Installing packages")"
 export DEBIAN_FRONTEND=noninteractive
@@ -216,7 +220,11 @@ EOF
 }
 
 # Initialize access before enabling a proxy, even if the existing URL is unchanged.
-hidevp-panel admin-access
+if [ -n "${HV_PROGRESS:-}" ]; then
+  hidevp-panel admin-access >/dev/null
+else
+  hidevp-panel admin-access
+fi
 INIT_ARGS=()
 if [ -n "$DOMAIN" ]; then
   INTERNAL=$(setting web_port); [ -n "$INTERNAL" ] || INTERNAL=$(free_port)
@@ -325,6 +333,8 @@ fi
 chmod +x "$STORE/hidevp.sh"
 ln -sf "$STORE/hidevp.sh" /usr/local/bin/hidevp
 progress 100
+# Only a direct console installation should print connection details.
+if [ -n "${HV_PROGRESS:-}" ]; then exit 0; fi
 
 echo
 if [ "$FIRST" = 1 ]; then
